@@ -86,6 +86,28 @@ SMTP_FROM=""       # от кого (по умолчанию = SMTP_USER)
 # Переопределения без правки скрипта (файл в .gitignore)
 [ -f "$SCRIPT_DIR/monitor.local.conf" ] && source "$SCRIPT_DIR/monitor.local.conf"
 
+# Центральный бот хранит данные вне исходников. Отдельная установка монитора
+# использует свой каталог; при отсутствии настроек сохраняются её локальные пороги.
+if [ -z "${BOT_DATA_DIR:-}" ]; then
+    if [ -f "$SCRIPT_DIR/bot.py" ] && [ -d /var/lib/telegram-bot ]; then
+        export BOT_DATA_DIR="/var/lib/telegram-bot"
+    else
+        export BOT_DATA_DIR="$SCRIPT_DIR"
+    fi
+fi
+export OWNER_ID
+if [ -f "$BOT_DATA_DIR/monitor_subscribers.json" ]; then
+    while IFS='=' read -r key value; do
+        case "$key" in
+            ALERTS_ENABLED|DISK_WARN|DISK_CRIT|RAM_WARN|CPU_WARN|CPU_CRIT|GPU_TEMP_WARN|GPU_TEMP_CRIT)
+                [[ "$value" =~ ^[0-9]+$ ]] && printf -v "$key" '%s' "$value" ;;
+        esac
+    done < <(python3 "$SCRIPT_DIR/alert_settings.py")
+    HDD_WARN="$DISK_WARN"
+fi
+# Выключение уведомлений не останавливает сбор снимков watchdog.
+[ "${ALERTS_ENABLED:-1}" = "0" ] && exit 0
+
 # Должен быть настроен хотя бы один канал уведомлений
 if [ -z "$BOT_TOKEN" ] && [ -z "$NTFY_URL" ] && [ -z "$WEBHOOK_URL" ] && [ -z "$ALERT_EMAIL" ]; then
     echo "monitor.sh: не настроен ни один канал уведомлений (Telegram/ntfy/webhook/email)" >&2
@@ -97,13 +119,23 @@ html_escape() {
     local s="$1"; s="${s//&/&amp;}"; s="${s//</&lt;}"; s="${s//>/&gt;}"; printf '%s' "$s"
 }
 
+# Значения для curl config передаются открытым дескриптором, не через argv.
+# Это касается URL Telegram, bearer ntfy и SMTP-пароля.
+curl_quote() {
+    local value="$1"
+    value="${value//\\/\\\\}"; value="${value//\"/\\\"}"
+    value="${value//$'\r'/\\r}"; value="${value//$'\n'/\\n}"
+    printf '"%s"' "$value"
+}
+
 # Отправка во ВСЕ настроенные каналы (гибко, не завязано на один Telegram)
 notify() {
     local msg="$1"
 
     # 1) Telegram
     if [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_ID" ]; then
-        curl -s --max-time 15 -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+        curl -s --max-time 15 -X POST \
+            --config <(printf 'url = %s\n' "$(curl_quote "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage")") \
             --data-urlencode "chat_id=${OWNER_ID}" \
             --data-urlencode "text=${msg}" \
             --data-urlencode "parse_mode=HTML" >/dev/null 2>&1
@@ -114,14 +146,17 @@ notify() {
         local plain args
         plain=$(printf '%s' "$msg" | sed -E 's/<[^>]+>//g; s/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g')
         args=(-s --max-time 15 -H "Title: Server Monitor" -H "Priority: high" -H "Tags: warning")
-        [ -n "$NTFY_TOKEN" ] && args+=(-H "Authorization: Bearer ${NTFY_TOKEN}")
-        curl "${args[@]}" -d "${plain}" "${NTFY_URL%/}/${NTFY_TOPIC}" >/dev/null 2>&1
+        curl "${args[@]}" --config <(
+            printf 'url = %s\n' "$(curl_quote "${NTFY_URL%/}/${NTFY_TOPIC}")"
+            [ -z "$NTFY_TOKEN" ] || printf 'header = %s\n' "$(curl_quote "Authorization: Bearer ${NTFY_TOKEN}")"
+        ) -d "${plain}" >/dev/null 2>&1
     fi
 
     # 3) Generic webhook (на будущее: интеграции/SaaS)
     if [ -n "$WEBHOOK_URL" ]; then
         curl -s --max-time 15 -H "Content-Type: text/plain; charset=utf-8" \
-            --data-binary "${msg}" "$WEBHOOK_URL" >/dev/null 2>&1
+            --data-binary "${msg}" \
+            --config <(printf 'url = %s\n' "$(curl_quote "$WEBHOOK_URL")") >/dev/null 2>&1
     fi
 
     # 4) Email (работает, когда Telegram недоступен)
@@ -137,7 +172,8 @@ notify() {
                 "$from" "$ALERT_EMAIL" "$subject" "$plain" | \
             curl -s --max-time 25 --ssl-reqd "smtps://${SMTP_HOST}:${SMTP_PORT:-465}" \
                 --mail-from "$from" --mail-rcpt "$ALERT_EMAIL" \
-                --user "${SMTP_USER}:${SMTP_PASS}" -T - >/dev/null 2>&1
+                --config <(printf 'user = %s\n' "$(curl_quote "${SMTP_USER}:${SMTP_PASS}")") \
+                -T - >/dev/null 2>&1
         elif command -v mail >/dev/null 2>&1; then
             printf '%s\n' "$plain" | mail -s "$subject" "$ALERT_EMAIL"
         fi

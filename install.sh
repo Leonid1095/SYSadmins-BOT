@@ -2,13 +2,14 @@
 
 # Останавливаем выполнение скрипта при любой ошибке
 set -e
+umask 022  # код и venv должны читаться выделенным пользователем агента
 
 # --- Переменные ---
 # URL вашего agent.py на GitHub. Убедитесь, что он верный.
 REPO_RAW="https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT/main"
 
 # Директория для установки
-INSTALL_DIR="/root/telegram-server-bot"
+INSTALL_DIR="/opt/botagent"
 
 # Имя сервиса systemd
 SERVICE_NAME="bot-agent.service"
@@ -81,7 +82,7 @@ echo_success "Зависимости установлены."
 
 # 3. Создание директории и скачивание агента
 echo_info "Создание директории $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR"
+install -d -m 755 -o root -g root "$INSTALL_DIR"
 cd "$INSTALL_DIR" || exit
 
 echo_info "Скачивание агента из репозитория..."
@@ -91,6 +92,7 @@ for f in agent.py agent_auth.py; do
     wget -q --timeout=30 --tries=3 -O "$INSTALL_DIR/$f" "$REPO_RAW/$f" \
         || echo_error "Не удалось скачать $f"
 done
+chmod 644 "$INSTALL_DIR/agent.py" "$INSTALL_DIR/agent_auth.py"
 echo_success "Скрипт агента скачан."
 
 # 4. Настройка виртуального окружения и установка библиотек
@@ -106,9 +108,8 @@ echo_info "Создание сервиса systemd ($SERVICE_NAME)..."
 
 # Секретный ключ — в отдельном файле с правами 0600 (не виден в самом юните)
 ENV_FILE="/etc/bot-agent.env"
-umask 077
-echo "SECRET_KEY=$SECRET_KEY" > "$ENV_FILE"
-chmod 600 "$ENV_FILE"
+install -m 600 -o root -g root /dev/null "$ENV_FILE"
+printf 'SECRET_KEY=%s\n' "$SECRET_KEY" > "$ENV_FILE"
 
 # Используем cat с HEREDOC для создания файла. Это удобно и наглядно.
 # Отдельный пользователь: агент только читает телеметрию, root ему не нужен,
@@ -116,9 +117,11 @@ chmod 600 "$ENV_FILE"
 AGENT_USER="botagent"
 id "$AGENT_USER" >/dev/null 2>&1 || useradd --system --no-create-home \
     --home-dir /nonexistent --shell /usr/sbin/nologin "$AGENT_USER"
-chown -R "$AGENT_USER":"$AGENT_USER" "$INSTALL_DIR"
-chown root:"$AGENT_USER" "$ENV_FILE"
-chmod 640 "$ENV_FILE"
+# Код и venv не должны изменяться процессом, принимающим запросы из сети.
+chown -R root:root "$INSTALL_DIR"
+chmod 755 "$INSTALL_DIR"
+chown root:root "$ENV_FILE"
+chmod 600 "$ENV_FILE"
 
 cat <<EOF > /etc/systemd/system/$SERVICE_NAME
 [Unit]

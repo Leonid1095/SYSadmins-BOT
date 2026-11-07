@@ -30,6 +30,9 @@ import catalog        # noqa: E402
 import sandbox        # noqa: E402 — граница read-only, общая с диалогом
 from deepen import deepen  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import alert_settings  # noqa: E402
+
 STATE_DIR = os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog")
 INCIDENTS_DIR = os.path.join(STATE_DIR, "incidents")
 
@@ -350,9 +353,9 @@ def main():
     delta = json.load(sys.stdin)
     events = delta.get("events") or []
 
-    if not events:
+    if not events or not alert_settings.load()["enabled"]:
         # Ради этого всё и затевалось: тихий день не стоит ни одного токена.
-        json.dump({"analysed": False, "reason": "дельты нет"},
+        json.dump({"analysed": False, "reason": "дельты нет или уведомления отключены"},
                   sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         return 0

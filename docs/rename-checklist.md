@@ -1,7 +1,7 @@
 # Переименование проекта в «PLGames Admin»
 
 Каталог переименовывается **не сам по себе**: путь `/home/plg/telegram-server-bot`
-зашит в трёх установленных systemd-юнитах и в root-кроне. Просто `mv` оставит
+зашит в установленных systemd-юнитах бота, сторожа и ответчика и в root-кроне. Просто `mv` оставит
 неработающий бот и молчащий мониторинг.
 
 ## Про имя с пробелом
@@ -29,7 +29,8 @@ NEW=/home/plg/plgames-admin
 ### 1. Остановить то, что держит каталог
 
 ```bash
-sudo systemctl stop telegram-server-bot.service watchdog.timer watchdog.service
+sudo systemctl stop watchdog.timer watchdog-ask.path
+sudo systemctl stop telegram-server-bot.service watchdog.service watchdog-ask.service
 ```
 
 ### 2. Убрать строку монитора из root-крона на время переезда
@@ -61,7 +62,7 @@ venv/bin/pip install -r requirements.txt -r requirements-watchdog.txt
 ```bash
 cd "$NEW"
 grep -rl '/home/plg/telegram-server-bot' \
-     --include='*.service' --include='*.timer' --include='*.md' --include='*.sh' . \
+     --include='*.service' --include='*.timer' --include='*.path' --include='*.md' --include='*.sh' . \
   | xargs sed -i 's|/home/plg/telegram-server-bot|/home/plg/plgames-admin|g'
 ```
 
@@ -81,11 +82,13 @@ sudo crontab -l | { cat; echo "*/5 * * * * $NEW/monitor.sh 2>/dev/null"; } | sud
 ```bash
 systemctl is-active telegram-server-bot.service   # active
 systemctl list-timers watchdog.timer --no-pager
-sudo -u tgbot "$NEW/venv/bin/python" -c 'import config; print(bool(config.OWNER_ID))'
+systemctl is-active watchdog-ask.path             # active
+sudo -u tgbot test -r /var/lib/watchdog/state.json
+sudo -u tgbot test -w /var/lib/telegram-bot
 "$NEW/monitor.sh" && echo "монитор отработал"
 ```
 
-И нажать в боте «📊 Статус активного сервера» — это единственная проверка,
+И нажать в боте «🖥 Этот сервер» — это единственная проверка,
 которая покрывает всю цепочку целиком.
 
 ## Что НЕ переименовывать

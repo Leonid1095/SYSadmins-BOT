@@ -51,6 +51,7 @@ from telegram.request import HTTPXRequest
 
 import config
 import agent_auth
+import alert_settings
 import infra  # чтение снимка сторожа: состояние машины и инфраструктуры
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchdog"))
@@ -204,6 +205,9 @@ def _atomic_write_json(path: str, data) -> None:
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
+            # mkstemp создаёт 0600: после нажатия кнопки plg иначе теряет
+            # доступ к настройкам и серверам. Родитель имеет setgid watchdog.
+            os.fchmod(f.fileno(), 0o660)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -216,27 +220,25 @@ def _atomic_write_json(path: str, data) -> None:
 
 def load_users():
     try:
-        with open(USERS_FILE, 'r', encoding='utf-8') as f: return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError): return {}
+        with open(USERS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 def save_users(users_data):
     _atomic_write_json(USERS_FILE, users_data)
 
 def load_monitor_subs():
     try:
-        with open(MONITOR_FILE, 'r', encoding='utf-8') as f: return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError): return {}
+        with open(MONITOR_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 def save_monitor_subs(data):
     _atomic_write_json(MONITOR_FILE, data)
 
-DEFAULT_MONITOR_SETTINGS = {
-    "enabled": True,
-    "disk_warn": 80,
-    "ram_warn": 90,
-    "cpu_warn": 90,   # проценты (0..100), как отдаёт агент psutil.cpu_percent
-    "gpu_temp_warn": 80,
-}
+DEFAULT_MONITOR_SETTINGS = dict(alert_settings.DEFAULTS)
 
 def is_valid_ip(ip: str) -> bool:
     """Проверяет, что это публичный IPv4-адрес.
@@ -312,9 +314,15 @@ def _verdict(value, warn, crit, wording):
 def get_status_text(data: dict, server_name: str) -> str:
     """Состояние удалённого сервера словами, а не только цифрами."""
     lines = [f"📊 <b>Сервер «{esc(server_name)}»</b>", ""]
+    settings = alert_settings.load()
+    remote_bands = {
+        "disk": alert_settings.bands("disk_warn", REMOTE_BANDS["disk"], settings),
+        "memory": alert_settings.bands("ram_warn", REMOTE_BANDS["memory"], settings),
+        "cpu": alert_settings.bands("cpu_warn", REMOTE_BANDS["cpu"], settings),
+    }
 
     disk = data.get('disk', {})
-    mark, note = _verdict(disk.get('percent'), *REMOTE_BANDS["disk"], {
+    mark, note = _verdict(disk.get('percent'), *remote_bands["disk"], {
         "ok": "запас есть", "warn": "стоит посмотреть, чем занято",
         "crit": "место кончается"})
     lines.append(f"{mark} <b>Диск</b> — занято {esc(disk.get('percent', '?'))}% "
@@ -322,14 +330,14 @@ def get_status_text(data: dict, server_name: str) -> str:
                  + (f". {note.capitalize()}." if note else ""))
 
     mem = data.get('memory', {})
-    mark, note = _verdict(mem.get('percent'), *REMOTE_BANDS["memory"], {
+    mark, note = _verdict(mem.get('percent'), *remote_bands["memory"], {
         "ok": "хватает", "warn": "в обрез",
         "crit": "на исходе, процессы могут падать"})
     lines.append(f"{mark} <b>Память</b> — занято {esc(mem.get('percent', '?'))}% "
                  f"({esc(mem.get('used', '?'))} из {esc(mem.get('total', '?'))} ГБ)"
                  + (f". {note.capitalize()}." if note else ""))
 
-    mark, note = _verdict(data.get('cpu'), *REMOTE_BANDS["cpu"], {
+    mark, note = _verdict(data.get('cpu'), *remote_bands["cpu"], {
         "ok": "не загружен", "warn": "нагрузка выше обычной",
         "crit": "процессор не справляется"})
     cpu_temp = data.get('cpu_temp')
@@ -339,7 +347,7 @@ def get_status_text(data: dict, server_name: str) -> str:
 
     gpu = data.get('gpu')
     if gpu:
-        mark, note = _verdict(gpu.get('temp'), 80, 90, {
+        mark, note = _verdict(gpu.get('temp'), *alert_settings.bands("gpu_temp_warn", (75, 85), settings), {
             "ok": "температура в норме", "warn": "горячевато",
             "crit": "перегрев, проверьте охлаждение"})
         lines.append(f"{mark} <b>Видеокарта</b> — {esc(gpu.get('name', '?'))}, "
@@ -538,16 +546,24 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
         return get_status_text(response.json(), server_name)
     except requests.exceptions.HTTPError as exc:
         code = exc.response.status_code if exc.response is not None else 0
-        hint = {
-            403: ("Агент не принял подпись. Обычно это старая версия агента — "
-                  "она ждёт ключ в заголовке. Переустановите агента: кнопка "
-                  "«Как установить агента»."),
-            503: ("У агента не настроен ключ: он запущен, но не видит SECRET_KEY. "
-                  "Проверьте на сервере <code>/etc/bot-agent.env</code> и "
-                  "<code>systemctl restart bot-agent</code>."),
-        }.get(code, "Агент ответил ошибкой — смотрите его журнал на сервере.")
-        logger.warning("Агент %s ответил %s", server['server_ip'], code)
-        return (f"⛔️ <b>«{esc(server_name)}» ответил ошибкой {code}</b>\n\n{hint}")
+        try:
+            payload = exc.response.json() if exc.response is not None else None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("error"), str):
+            hint = ("Ошибка пришла от HTTP-посредника или от неизвестного сервиса. "
+                    "Ответ агента не получен; состояние его ключа определить нельзя. "
+                    "Проверьте маршрут, прокси и доступ к порту 5000.")
+        else:
+            hint = {
+                403: ("Агент не принял подпись. Проверьте совпадение ключей, время "
+                      "на серверах и версию агента. Старая версия требует переустановки."),
+                503: ("Агент запущен, но ключ SECRET_KEY не настроен. Проверьте на сервере "
+                      "<code>/etc/bot-agent.env</code> и службу <code>bot-agent</code>."),
+            }.get(code, "Агент ответил ошибкой — смотрите его журнал на сервере.")
+            hint += f"\nПричина: {esc(payload['error'][:300])}"
+        logger.warning("HTTP-опрос %s ответил %s", server['server_ip'], code)
+        return (f"⛔️ <b>Опрос «{esc(server_name)}»: ошибка {code}</b>\n\n{hint}")
     except requests.exceptions.RequestException as exc:
         logger.error("Нет связи с агентом %s для %s: %s",
                      server['server_ip'], user_id, exc)
@@ -613,9 +629,8 @@ async def show_instructions_callback(update: Update, context: ContextTypes.DEFAU
 async def monitoring_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
     user_id = str(update.effective_user.id)
-    user_sub = load_monitor_subs().get(user_id)
-    is_subscribed = user_sub is not None and user_sub.get("enabled", False)
-    settings = user_sub if user_sub else DEFAULT_MONITOR_SETTINGS.copy()
+    settings = alert_settings.load(user_id, MONITOR_FILE)
+    is_subscribed = settings["enabled"]
 
     if is_subscribed:
         text = (
@@ -633,7 +648,7 @@ async def monitoring_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔕 <b>Алерты выключены</b>\n\n"
             "Сейчас бот ничего не присылает — состояние можно посмотреть только "
             "вручную.\n\n"
-            "Если включить, будут приходить сообщения о том, что:\n"
+            "После включения будут приходить сообщения о новых изменениях:\n"
             "• кончается место на диске или память;\n"
             "• упала служба или контейнер;\n"
             "• сайт перестал отвечать;\n"
@@ -682,8 +697,8 @@ async def monitor_unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await show(update,
                "🔕 <b>Алерты выключены</b>\n\n"
-               "Бот больше не будет присылать уведомления о поломках. "
-               "Состояние по-прежнему можно смотреть вручную в разделах "
+               "Автоматические уведомления и напоминания отключены. "
+               "Сбор состояния продолжается; его можно смотреть вручную в разделах "
                "«Этот сервер» и «Инфраструктура».\n\n"
                "Включить обратно можно в любой момент.",
                get_monitoring_keyboard(False, DEFAULT_MONITOR_SETTINGS))
@@ -701,8 +716,8 @@ THRESHOLD_HELP = {
                  "система начинает выгружать процессы на диск, и всё "
                  "заметно замедляется."),
     "cpu_warn": ("🔥 Загрузка процессора",
-                 "Предупредить, когда процессор занят настолько. Короткие "
-                 "всплески — норма; сообщение придёт, если нагрузка держится."),
+                 "Предупредить, когда процессор занят настолько. "
+                 "Это процент занятости CPU; очередь задач наблюдается отдельно."),
     "gpu_temp_warn": ("🎮 Температура видеокарты",
                       "Предупредить при таком нагреве. Выше 85°C карта "
                       "начинает сбрасывать частоты, чтобы не сгореть."),
@@ -727,13 +742,7 @@ async def monitor_set_threshold(update: Update, context: ContextTypes.DEFAULT_TY
 # Раньше имя параметра и число брались из нажатия как есть: `monitor_val_x_5`
 # завёл бы в файл подписок посторонний ключ, а `monitor_val_x_abc` ронял
 # обработчик на int(). Кнопки рисуем мы, но проверять надо то, что пришло.
-ADJUSTABLE_THRESHOLDS = {
-    "disk_warn": (50, 99),
-    "ram_warn": (50, 99),
-    "cpu_warn": (50, 100),
-    "gpu_temp_warn": (50, 100),
-}
-
+ADJUSTABLE_THRESHOLDS = alert_settings.LIMITS
 
 async def monitor_set_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1059,7 +1068,8 @@ async def ask_watchdog(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await thinking.edit_text(
-        f"{esc(answer)}\n\n<i>Можно спросить ещё — ответьте на это сообщение.</i>",
+        f"{esc(answer)}\n\n<i>Можно спросить ещё — ответьте на это сообщение.</i>\n"
+        f"<code>{esc(incident_id)}</code>",
         parse_mode='HTML', disable_web_page_preview=True)
 
 

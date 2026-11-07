@@ -34,16 +34,18 @@
 > случай остаётся более грубый, но живучий monitor.sh из root-крона.
 """
 
-import html
 import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import delta   # noqa: E402 — названия состояний общие с уведомлением
 import notify  # noqa: E402 — доставка и разбор события общие с первым сообщением
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import alert_settings  # noqa: E402
 
 STATE_DIR = os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
@@ -374,6 +376,8 @@ def process(incident_dir, bands, facts, now, token, owner):
 
 
 def main():
+    if not alert_settings.load()["enabled"]:
+        return 0
     token = os.environ.get("TELEGRAM_TOKEN", "")
     owner = os.environ.get("OWNER_ID", "")
     if not token or not owner:

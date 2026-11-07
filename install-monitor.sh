@@ -5,7 +5,7 @@
 #
 # Пример (Telegram):
 #   wget -qO- https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT/main/install-monitor.sh \
-#     | sudo bash -s -- --token 123:ABC --owner 1148520376
+#     | bash -s -- --token-file /run/private/telegram-token --owner <ID>
 #
 # С резервным каналом ntfy:
 #   ... --ntfy-url http://ntfy.example.com --ntfy-topic server-alerts
@@ -14,15 +14,19 @@ set -e
 
 REPO_RAW="https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT/main"
 INSTALL_DIR="/opt/server-monitor"
-TOKEN=""; OWNER=""; NTFY_URL=""; NTFY_TOPIC=""; NTFY_TOKEN=""
+TOKEN="${TELEGRAM_TOKEN:-}"; OWNER="${OWNER_ID:-}"
+NTFY_URL="${NTFY_URL:-}"; NTFY_TOPIC="${NTFY_TOPIC:-}"; NTFY_TOKEN="${NTFY_TOKEN:-}"
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
-        --token)      TOKEN="$2"; shift ;;
+        --token|--ntfy-token)
+            echo "Секрет в аргументе виден в ps. Используйте TELEGRAM_TOKEN/NTFY_TOKEN или --token-file/--ntfy-token-file." >&2
+            exit 1 ;;
+        --token-file) TOKEN="$(cat -- "$2")"; shift ;;
+        --ntfy-token-file) NTFY_TOKEN="$(cat -- "$2")"; shift ;;
         --owner)      OWNER="$2"; shift ;;
         --ntfy-url)   NTFY_URL="$2"; shift ;;
         --ntfy-topic) NTFY_TOPIC="$2"; shift ;;
-        --ntfy-token) NTFY_TOKEN="$2"; shift ;;
         --dir)        INSTALL_DIR="$2"; shift ;;
         *) echo "Неизвестный параметр: $1" >&2; exit 1 ;;
     esac
@@ -31,10 +35,10 @@ done
 
 [ "$(id -u)" -eq 0 ] || { echo "❌ Запустите под root (sudo)"; exit 1; }
 if [ -z "$TOKEN" ] && [ -z "$NTFY_URL" ]; then
-    echo "❌ Нужен хотя бы один канал: --token (Telegram) или --ntfy-url"; exit 1
+    echo "❌ Нужен хотя бы один канал: TELEGRAM_TOKEN/--token-file или --ntfy-url"; exit 1
 fi
 if [ -n "$TOKEN" ] && [ -z "$OWNER" ]; then
-    echo "❌ С --token обязателен --owner (ваш Telegram id)"; exit 1
+    echo "❌ С Telegram обязателен --owner (ваш Telegram id)"; exit 1
 fi
 
 # Зависимости
@@ -45,11 +49,13 @@ echo "INFO: установка в $INSTALL_DIR ..."
 mkdir -p "$INSTALL_DIR"
 
 # monitor.sh из репозитория (с таймаутами, чтобы не зависнуть на сети/прокси)
-if ! curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
-        "$REPO_RAW/monitor.sh" -o "$INSTALL_DIR/monitor.sh"; then
-    echo "❌ Не удалось скачать monitor.sh (сеть/прокси). Повторите позже." >&2
-    exit 1
-fi
+for file in monitor.sh alert_settings.py; do
+    if ! curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
+            "$REPO_RAW/$file" -o "$INSTALL_DIR/$file"; then
+        echo "❌ Не удалось скачать $file (сеть/прокси). Повторите позже." >&2
+        exit 1
+    fi
+done
 chmod 700 "$INSTALL_DIR/monitor.sh"
 
 # Секреты — в env-файл вне каталога установки (0600, root). В .py их не пишем:

@@ -62,7 +62,8 @@ class CatalogTest(unittest.TestCase):
             self.assertIn("не в состоянии failed", str(ctx.exception))
 
     def test_целый_контейнер_перезапускать_нечего(self):
-        with mock.patch.object(catalog, "broken_containers", return_value=set()):
+        with mock.patch.object(catalog, "_container_rows",
+                               return_value={"svod-bot-1": ("running", "Up 2 hours")}):
             with self.assertRaises(catalog.RemedyError):
                 catalog.resolve("restart_container", "svod-bot-1")
 
@@ -155,7 +156,8 @@ class CatalogTest(unittest.TestCase):
     # --- Разрешения: новые действия -----------------------------------------
 
     def test_остановленный_контейнер_поднимается(self):
-        with mock.patch.object(catalog, "stopped_containers", return_value={"svod-bot-1"}), \
+        with mock.patch.object(catalog, "_container_rows",
+                               return_value={"svod-bot-1": ("exited", "Exited (137)")}), \
              mock.patch.object(catalog, "ignored_containers", return_value=[]):
             cmd = catalog.resolve("start_container", "svod-bot-1")
         # Именно start: compose up умеет тянуть образы и пересоздавать контейнер,
@@ -204,7 +206,8 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(cmd, ["systemctl", "restart", "--", "demo-app.service"])
 
     def test_сломанный_контейнер_перезапускается(self):
-        with mock.patch.object(catalog, "broken_containers", return_value={"svod-bot-1"}):
+        with mock.patch.object(catalog, "_container_rows",
+                               return_value={"svod-bot-1": ("exited", "Exited (137)")}):
             cmd = catalog.resolve("restart_container", "svod-bot-1")
         self.assertEqual(cmd, ["docker", "restart", "--", "svod-bot-1"])
 
@@ -215,7 +218,8 @@ class CatalogTest(unittest.TestCase):
         """Ни один построитель не должен возвращать строку: строка означала бы
         shell, а shell означал бы, что имя цели снова становится кодом."""
         with mock.patch.object(catalog, "failed_units", return_value={"a.service"}), \
-             mock.patch.object(catalog, "broken_containers", return_value={"c"}), \
+             mock.patch.object(catalog, "_container_rows",
+                               return_value={"c": ("exited", "Exited (137)")}), \
              mock.patch.object(catalog, "stopped_containers", return_value={"c"}), \
              mock.patch.object(catalog, "ignored_containers", return_value=[]):
             for action_id, target in (("restart_unit", "a.service"),

@@ -20,6 +20,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import alert_settings  # noqa: E402
+
 API = "https://api.telegram.org"
 TIMEOUT = 20
 
@@ -197,7 +200,7 @@ def keyboard(result):
 
 def main():
     result = json.load(sys.stdin)
-    if not result.get("analysed"):
+    if not result.get("analysed") or not alert_settings.load()["enabled"]:
         return 0
 
     token = os.environ.get("TELEGRAM_TOKEN", "")

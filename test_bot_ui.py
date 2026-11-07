@@ -213,6 +213,7 @@ class RemoteStatusExplainsFailures(unittest.TestCase):
     def test_503_says_key_not_configured(self):
         response = MagicMock()
         response.status_code = 503
+        response.json.return_value = {"error": "SECRET_KEY is not configured on the agent"}
         error = bot.requests.exceptions.HTTPError(response=response)
         text = self._fetch(error)
         self.assertIn("ключ", text.lower())
@@ -221,6 +222,7 @@ class RemoteStatusExplainsFailures(unittest.TestCase):
     def test_403_points_at_old_agent(self):
         response = MagicMock()
         response.status_code = 403
+        response.json.return_value = {"error": "запрос не подписан"}
         error = bot.requests.exceptions.HTTPError(response=response)
         text = self._fetch(error)
         self.assertIn("подпис", text.lower())

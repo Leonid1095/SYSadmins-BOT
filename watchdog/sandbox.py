@@ -114,6 +114,7 @@ class ModelOptions:
     api_key_env: str | None = None
     output_schema: dict | None = None
     extra: dict = field(default_factory=dict)
+    system_prompt_template: str | None = None
 
 
 def options(cwd, system_prompt, max_turns, model=None, tier="normal",
@@ -126,6 +127,7 @@ def options(cwd, system_prompt, max_turns, model=None, tier="normal",
     spec = ai_config.resolve(tier, model=model)
     provider = spec.get("provider", "anthropic")
     return ModelOptions(
+        system_prompt_template=system_prompt,
         provider=provider,
         model=spec.get("model", ""),
         system_prompt=render_system_prompt(system_prompt, provider),

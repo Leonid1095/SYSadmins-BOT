@@ -133,10 +133,24 @@ def _restart_unit(target):
     return ["systemctl", "restart", "--", target]
 
 
-def _restart_container(target):
-    if not target or not CONTAINER_RE.match(target):
+def _checked_container(target):
+    """Одинаковые запреты для start и restart: рестарт тоже запускает задачу."""
+    if not target or not CONTAINER_RE.fullmatch(target):
         raise RemedyError(f"Недопустимое имя контейнера: {target!r}")
-    if target not in broken_containers():
+    if any(fnmatch.fnmatch(target, p) for p in ignored_containers()):
+        raise RemedyError(f"Контейнер {target} останавливается штатно — запуск запрещён")
+    state, status = _container_rows().get(target, (None, ""))
+    if state is None:
+        raise RemedyError(f"Контейнера {target} на машине нет или Docker недоступен")
+    if CLEAN_EXIT_RE.match(status.strip()):
+        raise RemedyError(f"Контейнер {target} завершился сам с кодом 0 — "
+                          "это разовая задача, а не поломка")
+    return state, status
+
+
+def _restart_container(target):
+    state, status = _checked_container(target)
+    if state == "running" and "unhealthy" not in status.lower():
         raise RemedyError(f"Контейнер {target} сейчас в порядке — рестарт не нужен")
     return ["docker", "restart", "--", target]
 
@@ -153,25 +167,11 @@ def _vacuum_journal(target):
 
 
 def _start_container(target):
-    # Именно start, а НЕ compose up: последний умеет тянуть образы и
-    # пересоздавать контейнер, то есть менять то, что запущено. Это другой
-    # класс полномочий, и в каталоге ему не место.
-    if not target or not CONTAINER_RE.match(target):
-        raise RemedyError(f"Недопустимое имя контейнера: {target!r}")
-    if any(fnmatch.fnmatch(target, p) for p in ignored_containers()):
-        raise RemedyError(f"Контейнер {target} останавливается штатно — поднимать не нужно")
-    if target not in stopped_containers():
-        # Отказ обязан говорить правду о причине. «Не остановлен» про
-        # завершившуюся миграцию — это неверный диагноз, а неверный диагноз
-        # владелец принимает за факт: ровно так сегодня уже вышло с ключом
-        # агента, где ответ моста выдавался за ответ агента.
-        state, status = _container_rows().get(target, (None, ""))
-        if state is None:
-            raise RemedyError(f"Контейнера {target} на машине нет")
-        if CLEAN_EXIT_RE.match(status.strip()):
-            raise RemedyError(f"Контейнер {target} завершился сам с кодом 0 — "
-                              f"это разовая задача, а не поломка")
-        raise RemedyError(f"Контейнер {target} сейчас работает — поднимать нечего")
+    # start не тянет образы и не пересоздаёт контейнер, в отличие от compose up.
+    state, _status = _checked_container(target)
+    if state not in ("exited", "created", "dead"):
+        reason = "перезапускается" if state == "restarting" else "работает"
+        raise RemedyError(f"Контейнер {target} сейчас {reason} — поднимать нечего")
     return ["docker", "start", "--", target]
 
 

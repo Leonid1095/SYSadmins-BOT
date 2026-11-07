@@ -5,8 +5,8 @@
 том, что считать событием, принимает delta.py; разделение намеренное, чтобы
 сравнивать снимки можно было без риска, что вчерашний порог поменялся сегодня.
 
-Работает на голой stdlib и системном python3: запускается из-под root по таймеру,
-где venv проекта недоступен. Каждый детектор изолирован — сломавшийся smartctl не
+Работает на stdlib под plg из systemd-таймера; привилегированные чтения
+выполняет через узкие команды sudo. Каждый детектор изолирован — сломавшийся smartctl не
 должен унести с собой весь снимок, поэтому его ошибка становится обычным фактом
 в разделе "errors".
 """
@@ -155,17 +155,32 @@ class Collector:
     def cpu(self):
         """Средняя нагрузка, нормированная на число ядер.
 
-        Мгновенную утилизацию намеренно не берём: снимок раз в 5 минут поймал бы
-        случайный всплеск и создал ложную дельту. loadavg усредняет сам.
+        Очередь усредняется за пять минут. Утилизация за секунду измеряется
+        отдельно: именно её порог настраивается кнопкой в боте.
         """
         cores = os.cpu_count() or 1
         load1, load5, load15 = os.getloadavg()
-        return {
+        result = {
             "cores": cores,
             "load_per_core_pct": round(load5 / cores * 100),
             "load1": round(load1, 2),
             "load15": round(load15, 2),
         }
+        def counters():
+            with open("/proc/stat", encoding="utf-8") as f:
+                values = [int(v) for v in f.readline().split()[1:9]]
+            return sum(values), values[3] + values[4]
+        try:
+            total_before, idle_before = counters()
+            time.sleep(1)
+            total_after, idle_after = counters()
+            elapsed = total_after - total_before
+            if elapsed > 0:
+                result["util_pct"] = max(0, min(100, round(
+                    100 * (1 - (idle_after - idle_before) / elapsed))))
+        except (OSError, ValueError, IndexError):
+            pass  # очередь доступна даже при отказе дополнительного измерения
+        return result
 
     def temperature(self):
         """Температура CPU из hwmon, если ядро её отдаёт."""

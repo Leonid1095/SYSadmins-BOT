@@ -22,6 +22,8 @@ sudo на smartctl. Собирать то же самое второй раз о
 import html
 import json
 import os
+
+import alert_settings
 from datetime import datetime, timezone
 
 
@@ -128,10 +130,14 @@ def render_host(snapshot):
     """Состояние самой машины — человеческим языком, с объяснением каждой цифры."""
     facts = snapshot.get("facts", {})
     lines = []
+    settings = alert_settings.load()
+    bands = dict(BANDS)
+    bands["disk"] = alert_settings.bands("disk_warn", BANDS["disk"], settings)
+    bands["memory"] = alert_settings.bands("ram_warn", BANDS["memory"], settings)
 
     disk = (facts.get("disk") or {}).get("root") or {}
     pct, free = disk.get("pct"), disk.get("free_gb")
-    band = _band(pct, *BANDS["disk"])
+    band = _band(pct, *bands["disk"])
     if pct is None:
         lines.append(f"{MARK['unknown']} <b>Диск</b> — данных нет")
     else:
@@ -145,13 +151,13 @@ def render_host(snapshot):
 
     hdd = (facts.get("disk") or {}).get("hdd")
     if hdd:
-        band = _band(hdd.get("pct"), *BANDS["disk"])
+        band = _band(hdd.get("pct"), *bands["disk"])
         lines.append(f"{MARK[band]} <b>Диск бэкапов</b> — занято {hdd.get('pct')}%, "
                      f"свободно {hdd.get('free_gb')} ГБ.")
 
     mem = facts.get("memory") or {}
     used, total = mem.get("used_pct"), mem.get("total_gb")
-    band = _band(used, *BANDS["memory"])
+    band = _band(used, *bands["memory"])
     if used is not None:
         tail = {
             "ok": "хватает",
@@ -183,9 +189,14 @@ def render_host(snapshot):
             "warn": "очередь на процессор длиннее обычного",
             "crit": "процессор не справляется, задачи стоят в очереди",
         }[band]
-        lines.append(f"{MARK[band]} <b>Процессор</b> — загрузка {load_pct}% "
+        lines.append(f"{MARK[band]} <b>Очередь к процессору</b> — {load_pct}% "
                      f"на {cores} {_plural(cores, 'ядро', 'ядра', 'ядер')} "
                      f"(за 5 мин). {tail.capitalize()}.")
+
+    util = cpu.get("util_pct")
+    if util is not None:
+        band = _band(util, *alert_settings.bands("cpu_warn", (85, 95), settings))
+        lines.append(f"{MARK[band]} <b>Занятость процессора</b> — {util}% (замер за 1 с).")
 
     temp = (facts.get("temperature") or {}).get("cpu_c")
     if temp is not None:

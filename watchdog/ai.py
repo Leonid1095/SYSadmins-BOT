@@ -26,6 +26,7 @@ import re
 import sys
 import tempfile
 import time
+from dataclasses import replace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -263,11 +264,15 @@ async def _openai(spec, prompt, options):
     if key:
         headers["Authorization"] = f"Bearer {key}"
 
+    system_prompt = options.system_prompt
+    if options.output_schema:
+        system_prompt += _schema_hint(options.output_schema)
+    payload = bundle_incident(options.cwd) + "\n\n" + prompt
     body = {
         "model": spec.get("model") or options.model,
         "messages": [
-            {"role": "system", "content": options.system_prompt},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": payload},
         ],
         "temperature": 0.2,
     }
@@ -432,8 +437,21 @@ async def run(prompt, options):
         # цикле окажется запасной, и модель основного уехала бы к нему.
         if spec.get("provider") == options.provider:
             spec = dict(spec, model=options.model or spec.get("model"))
+        # Запасному нужны его timeout/effort/адрес/credentials и описание
+        # доступа к файлам. Наследование настроек основного ломало fallback.
+        template = options.system_prompt_template
+        provider_options = replace(
+            options, provider=spec["provider"], model=spec.get("model") or options.model,
+            system_prompt=(sandbox.render_system_prompt(template, spec["provider"])
+                           if template is not None else options.system_prompt),
+            effort=spec.get("effort"),
+            timeout_sec=int(spec.get("timeout_sec", options.timeout_sec)),
+            max_steps=int(spec.get("max_steps", options.max_steps)),
+            data_dir=spec.get("data_dir"), mcode=spec.get("mcode"),
+            base_url=spec.get("base_url"), api_key_env=spec.get("api_key_env"),
+        )
         try:
-            text, meta = await handler(spec, prompt, options)
+            text, meta = await handler(spec, prompt, provider_options)
         except Exception as exc:  # провайдер не ответил — идём к следующему
             message = f"{type(exc).__name__}: {exc}"
             failed.append(f"{spec.get('provider')}/{spec.get('model')}: {message}")

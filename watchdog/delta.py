@@ -29,11 +29,15 @@ LOCAL_CONF = os.path.join(BASE_DIR, "monitor.local.conf")
 STATE_DIR = os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 
+sys.path.insert(0, BASE_DIR)
+import alert_settings  # noqa: E402
+
 # Пороги. «Растущие» — чем больше, тем хуже; для сертификатов наоборот.
 RISING = {
     ("disk", "pct"): (80, 90),
     ("memory", "used_pct"): (90, 95),
     ("cpu", "load_per_core_pct"): (150, 250),
+    ("cpu", "util_pct"): (85, 95),
     ("temperature", "cpu_c"): (80, 90),
 }
 
@@ -56,6 +60,7 @@ REMOTE_RISING = {
     "disk_pct": (80, 90),
     "mem_pct": (90, 95),
     "cpu_pct": (85, 95),
+    "gpu_temp": (75, 85),
 }
 
 CERT_DAYS = (30, 10)   # warn / crit — предупредить, пока продление ещё возможно
@@ -93,6 +98,8 @@ def describe(field, name, value):
         "used_pct": f"оперативной памяти занято {value}%",
         "load_per_core_pct": f"очередь к процессору {value}% от числа ядер",
         "cpu_c": f"температура процессора {value}°C",
+        "util_pct": f"процессор занят на {value}%",
+        "gpu_temp": f"температура видеокарты {value}°C",
         # То же для удалённых серверов. Раньше их метрики уходили как
         # «disk_pct=93» — тот же отладочный вывод, от которого избавлялись
         # у локальных, просто в ветке, до которой не дошли руки.
@@ -216,6 +223,7 @@ class DeltaBuilder:
         self.now_ts = now_ts if now_ts is not None else time.time()
         self.bands = {}
         self.events = []
+        self.settings = alert_settings.load()
 
     def _flapping(self, slot):
         """Регистрирует смену полосы и отвечает, замолчал ли объект.
@@ -250,7 +258,9 @@ class DeltaBuilder:
         if was == now:
             return
 
-        state = self._flapping(f"{kind}.{key}")
+        # Диск, RAM, CPU и GPU одного узла меняются независимо. Иначе
+        # четыре разных предупреждения сразу ошибочно объявлялись дребезгом.
+        state = self._flapping(slot or f"{kind}.{key}")
         if state == "muted":
             return
         if state == "started":
@@ -276,6 +286,11 @@ class DeltaBuilder:
 
     def numeric(self, facts):
         for (section, field), (warn, crit) in RISING.items():
+            preference = {("disk", "pct"): "disk_warn",
+                          ("memory", "used_pct"): "ram_warn",
+                          ("cpu", "util_pct"): "cpu_warn"}.get((section, field))
+            if preference:
+                warn, crit = alert_settings.bands(preference, (warn, crit), self.settings)
             data = facts.get(section)
             if not isinstance(data, dict):
                 continue
@@ -364,6 +379,9 @@ class DeltaBuilder:
             if not reachable:
                 continue
             for field, (warn, crit) in REMOTE_RISING.items():
+                preference = {"disk_pct": "disk_warn", "mem_pct": "ram_warn",
+                              "cpu_pct": "cpu_warn", "gpu_temp": "gpu_temp_warn"}[field]
+                warn, crit = alert_settings.bands(preference, (warn, crit), self.settings)
                 if field not in entry:
                     continue
                 value = entry[field]
