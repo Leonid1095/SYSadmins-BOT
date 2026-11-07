@@ -218,23 +218,42 @@ class Collector:
 
     def docker(self):
         """Контейнеры не в порядке, разложенные по типу беды."""
-        out = _run(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
+        out = _run(["docker", "ps", "-a", "--format",
+                    '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.service"}}'])
         if out is None:
             return None
-        stopped, unhealthy, restarting = [], [], []
+        stopped, unhealthy, restarting, completed_jobs = [], [], [], []
+        jobs = []
         total = 0
         for line in out.splitlines():
             parts = line.split("\t")
-            if len(parts) != 3:
+            if len(parts) not in (3, 4):
                 continue
             total += 1
-            name, state, status = parts
-            if "unhealthy" in status.lower():
+            name, state, status = parts[:3]
+            service = parts[3] if len(parts) == 4 else ""
+            if state == "running" and "unhealthy" in status.lower():
                 unhealthy.append(name)
             elif state == "restarting":
                 restarting.append(name)
             elif state != "running":
                 stopped.append(name)
+                if state == "exited" and service in ("migrate", "minio-init"):
+                    jobs.append(name)
+        # 06.11.2026: успешный одноразовый job не является упавшим сервисом.
+        # Ошибку inspect, ненулевой exit и OOM по-прежнему считаем тревогой.
+        if jobs:
+            finished = _run(["docker", "inspect", "--format",
+                             "{{.Name}}\t{{.State.ExitCode}}\t{{.State.OOMKilled}}",
+                             "--", *jobs])
+            for line in (finished or "").splitlines():
+                parts = line.split("\t")
+                if len(parts) == 3:
+                    name, code, oom = parts
+                    name = name.lstrip("/")
+                    if name in jobs and code == "0" and oom == "false":
+                        stopped.remove(name)
+                        completed_jobs.append(name)
         return {
             # Общее число нужно, чтобы бот мог сказать «работают 47 из 54».
             # Само по себе оно события не рождает: delta.py сравнивает только
@@ -244,6 +263,7 @@ class Collector:
             "stopped": sorted(stopped),
             "unhealthy": sorted(unhealthy),
             "restarting": sorted(restarting),
+            "completed_jobs": sorted(completed_jobs),
         }
 
     # --- Диски и сеть -----------------------------------------------------

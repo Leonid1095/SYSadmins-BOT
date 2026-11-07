@@ -20,12 +20,15 @@ import re
 import sqlite3
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from collect import CIV4_ROOMS_DIR, PLGAMESBOT_DB  # noqa: E402 — пути определены один раз
 
 CMD_TIMEOUT = 20
 MAX_BYTES = 24_000   # хватает на разбор, но не топит контекст аналитика
+NGINX_SITES_DIR = "/etc/nginx/sites-enabled"
+NGINX_LOG_DIR = "/var/log/nginx"
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._\-\\]{1,128}\.(service|socket|timer)$")
 CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
@@ -172,13 +175,58 @@ def _cpu_context(_key):
 
 def _http_context(url):
     """Веб-эндпоинт отвалился — смотрим, что говорит фронт-прокси."""
-    ctx = {"http-nginx-error.txt": _capture(
-        ["tail", "-n", "60", "/var/log/nginx/error.log"])}
-    host = re.sub(r"^https?://", "", url).split("/")[0]
-    if re.fullmatch(r"[A-Za-z0-9.\-]{1,253}", host):
-        ctx[f"http-{host}-nginx-conf.txt"] = _capture(
-            ["grep", "-rl", "--", host, "/etc/nginx/sites-enabled/"])
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return {}
+    if not re.fullmatch(r"[A-Za-z0-9.\-]{1,253}", host):
+        return {}
+    ctx, configs, logs, log_hosts = {}, [], set(), {host}
+    try:
+        entries = sorted(os.listdir(NGINX_SITES_DIR))
+    except OSError:
+        entries = []
+    for entry in entries:
+        path = os.path.join(NGINX_SITES_DIR, entry)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read(MAX_BYTES)
+        except OSError:
+            continue
+        names = [name for match in re.finditer(r"(?m)^\s*server_name\s+([^;]+);", text)
+                 for name in match.group(1).split()]
+        if host not in names:
+            continue
+        # Только маршрутизация и журналы: заголовки авторизации сюда не входят.
+        directives = [line.strip() for line in text.splitlines()
+                      if re.match(r"\s*(server_name|listen|proxy_pass|error_log|access_log|include|return)\s", line)]
+        configs.append(path + "\n" + "\n".join(directives))
+        # Старый домен может перенаправлять на canonical vhost того же файла.
+        redirects = re.findall(r"return\s+30[1278]\s+https?://([A-Za-z0-9.\-]+)", text)
+        log_hosts.update(target for target in redirects if target in names)
+        for match in re.finditer(r"(?m)^\s*error_log\s+([^\s;]+)", text):
+            log = os.path.realpath(match.group(1))
+            if log.startswith(os.path.realpath(NGINX_LOG_DIR) + os.sep):
+                logs.add(log)
+    ctx[f"http-{host}-nginx-conf.txt"] = _redact_http_context(
+        "\n\n".join(configs) or "(конфигурация vhost не найдена)")
+    if not logs:
+        logs.add(os.path.join(NGINX_LOG_DIR, "error.log"))
+    for log in sorted(logs):
+        tail = _read_tail(log)
+        # Общий error.log обслуживает несколько сайтов: чужие отказы не улики.
+        relevant = [line for line in tail.splitlines()
+                    if any(re.search(r"server:\s*" + re.escape(name) + r"(?:,|\s|$)", line)
+                           for name in log_hosts)]
+        ctx[f"http-{host}-{os.path.basename(log)}.txt"] = _redact_http_context(
+            "\n".join(relevant) or "(в хвосте журнала нет записей этого vhost)")
     return ctx
+
+
+def _redact_http_context(text):
+    """Не передаём аналитику ключи из query-string и URL userinfo."""
+    text = re.sub(r"(https?://)[^/\s@]+@", r"\1[скрыто]@", text)
+    return re.sub(r'\?[^\s";]*', '?[скрыто]', text)
 
 
 def _smart_context(dev):
