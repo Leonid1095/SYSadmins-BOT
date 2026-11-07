@@ -27,7 +27,8 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai              # noqa: E402 — вызов модели: провайдер выбирается данными
 import catalog        # noqa: E402
-import sandbox        # noqa: E402 — граница read-only, общая с диалогом
+import sandbox
+import safe_files        # noqa: E402 — граница read-only, общая с диалогом
 from deepen import deepen  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -142,16 +143,13 @@ def new_incident_dir():
     while os.path.exists(path):
         suffix += 1
         path = os.path.join(INCIDENTS_DIR, f"{stamp}-{suffix}")
-    # 0770 нужны, чтобы бот (tgbot) мог дописать сюда выбор владельца и вопрос
-    # к аналитику: общего у них ровно столько, сколько нужно, через группу
-    # watchdog.
-    #
-    # chmod обязателен отдельной строкой. Режим в makedirs режется umask, а под
-    # systemd он 0022 — каталоги получались 2750, без записи для группы. Из-за
-    # этого молча не работала запись выбора владельца: record_choice гасил
-    # ошибку прав, и аудит нажатий был пуст всё время существования сторожа.
-    os.makedirs(path, mode=0o770)
-    os.chmod(path, 0o2770)
+    # Bot may append choices, but may not replace facts, verdicts or directories.
+    os.makedirs(path, mode=0o750)
+    os.chmod(path, 0o2750)
+    fd = os.open(os.path.join(path, "choices.jsonl"),
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o660)
+    os.fchmod(fd, 0o660)
+    os.close(fd)
     return path
 
 
@@ -327,9 +325,15 @@ def choose_model(events, now=None):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {"day": today, "count": MAX_CRIT_UPGRADES_PER_DAY}
+    if not isinstance(data, dict):
+        data = {"day": today, "count": MAX_CRIT_UPGRADES_PER_DAY}
     used = data.get("count", 0) if data.get("day") == today else 0
+    if type(used) is not int or used < 0:
+        used = MAX_CRIT_UPGRADES_PER_DAY
 
     if used >= MAX_CRIT_UPGRADES_PER_DAY:
         return {"model": sandbox.MODEL, "tier": "normal", "upgraded": False,
@@ -338,13 +342,10 @@ def choose_model(events, now=None):
     # Счётчик увеличиваем до разбора, а не после. Разбор может не дойти до
     # конца, и тогда попытка окажется неучтённой — но потратит те же ресурсы.
     try:
-        tmp = f"{path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"day": today, "count": used + 1}, f)
-        os.replace(tmp, path)
-        os.chmod(path, 0o640)
+        safe_files.atomic_json(path, {"day": today, "count": used + 1})
     except OSError:
-        pass
+        return {"model": sandbox.MODEL, "tier": "normal", "upgraded": False,
+                "exhausted": True, "budget_error": True}
     return {"model": sandbox.MODEL_CRIT, "tier": "crit", "upgraded": True,
             "exhausted": False, "used": used + 1, "limit": MAX_CRIT_UPGRADES_PER_DAY}
 
@@ -360,7 +361,7 @@ def main():
         sys.stdout.write("\n")
         return 0
 
-    os.makedirs(INCIDENTS_DIR, mode=0o2770, exist_ok=True)
+    os.makedirs(INCIDENTS_DIR, mode=0o2750, exist_ok=True)
     prune_incidents()
 
     incident_dir = new_incident_dir()

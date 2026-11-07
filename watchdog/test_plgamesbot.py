@@ -438,7 +438,8 @@ class КонтекстДляРазбора(unittest.TestCase):
         con = sqlite3.connect(self.db)
         con.execute("ALTER TABLE streamers ADD COLUMN telegram_id INTEGER")
         con.execute("UPDATE streamers SET telegram_id = 111 WHERE twitch_username = 'bez_moda'")
-        con.commit(); con.close()
+        con.commit()
+        con.close()
         self.old = deepen.PLGAMESBOT_DB
         deepen.PLGAMESBOT_DB = self.db
 

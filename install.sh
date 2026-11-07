@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Останавливаем выполнение скрипта при любой ошибке
-set -e
+set -euo pipefail
 umask 022  # код и venv должны читаться выделенным пользователем агента
 
 # --- Переменные ---
@@ -42,12 +42,14 @@ echo_error() {
 # ключ из файла и не светит его нигде.
 SECRET_KEY="${SECRET_KEY:-}"
 while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --key-file|--allow-from)
+            [ "$#" -ge 2 ] && [[ "$2" != --* ]] \
+                || { echo "Параметру $1 нужно значение" >&2; exit 1; } ;;
+    esac
     case $1 in
         --key)
-            SECRET_KEY="$2"; shift
-            echo "⚠️  ВНИМАНИЕ: ключ передан аргументом — он виден в 'ps' любому" >&2
-            echo "    пользователю этой машины. Предпочтительно: SECRET_KEY=... bash install.sh" >&2
-            ;;
+            echo_error "Ключ в аргументе виден в ps. Используйте SECRET_KEY или --key-file." ;;
         --key-file)
             [ -r "$2" ] || echo_error "Не читается файл ключа: $2"
             SECRET_KEY="$(tr -d '\r\n' < "$2")"; shift ;;
@@ -74,6 +76,14 @@ ALLOW_FROM="${ALLOW_FROM:-}"
 
 echo_info "Начало установки агента мониторинга..."
 
+[ "$(id -u)" -eq 0 ] || echo_error "Запустите под root"
+# Keep the supported key format representable identically in systemd env files.
+[[ "$SECRET_KEY" =~ ^[A-Za-z0-9_.:-]{16,256}$ ]] \
+    || echo_error "Ключ: 16–256 символов A–Z, a–z, 0–9, _, ., :, -"
+
+python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' \
+    || echo_error "Нужен Python 3.10 или новее"
+
 # 2. Установка зависимостей
 echo_info "Обновление пакетов и установка зависимостей (python3-venv, wget)..."
 apt-get update > /dev/null
@@ -88,7 +98,7 @@ cd "$INSTALL_DIR" || exit
 echo_info "Скачивание агента из репозитория..."
 # agent_auth.py обязателен: агент проверяет подпись запроса, а не принимает
 # секрет заголовком — иначе ключ уходил бы по HTTP открытым текстом.
-for f in agent.py agent_auth.py; do
+for f in agent.py agent_auth.py requirements-agent.txt; do
     wget -q --timeout=30 --tries=3 -O "$INSTALL_DIR/$f" "$REPO_RAW/$f" \
         || echo_error "Не удалось скачать $f"
 done
@@ -98,9 +108,10 @@ echo_success "Скрипт агента скачан."
 # 4. Настройка виртуального окружения и установка библиотек
 echo_info "Создание виртуального окружения..."
 python3 -m venv venv
+venv/bin/python -m pip install --quiet --upgrade "pip>=26.2"
 echo_info "Установка Flask, psutil и gunicorn (фиксированные версии)..."
-# gunicorn 23.0.0, а не 22: в версиях ниже CVE-2024-6827 (TE.CL request smuggling).
-venv/bin/pip install --quiet --no-cache-dir "Flask==3.0.3" "psutil==6.0.0" "gunicorn==23.0.0"
+# Версии в requirements-agent.txt; старые 22.x уязвимы к request smuggling.
+venv/bin/pip install --quiet --no-cache-dir -r "$INSTALL_DIR/requirements-agent.txt"
 echo_success "Виртуальное окружение настроено."
 
 # 5. Создание файла сервиса systemd

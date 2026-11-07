@@ -15,11 +15,6 @@ for _envf in "${BOT_ENV_FILE:-}" /etc/telegram-server-bot.env /etc/server-monito
 done
 BOT_TOKEN="${TELEGRAM_TOKEN:-}"
 OWNER_ID="${OWNER_ID:-}"
-# Совместимость со старыми установками, где секреты лежали в config.py.
-if [ -z "$BOT_TOKEN" ] && [ -f "$SCRIPT_DIR/config.py" ]; then
-    BOT_TOKEN=$(cd "$SCRIPT_DIR" && python3 -c "import config; print(config.TELEGRAM_TOKEN)" 2>/dev/null)
-    OWNER_ID=$(cd "$SCRIPT_DIR" && python3 -c "import config; print(config.OWNER_ID)" 2>/dev/null)
-fi
 # Проверка «настроен хотя бы один канал» — ниже, после загрузки monitor.local.conf
 
 # Состояние антиспама. Раньше лежало в /tmp по предсказуемому имени: каталог
@@ -30,12 +25,18 @@ fi
 # загрузке. Держим состояние в приватном каталоге; /tmp остаётся запасным путём
 # для запуска без прав на /var/lib.
 STATE_DIR="${MONITOR_STATE_DIR:-/var/lib/server-monitor}"
-if ! mkdir -p "$STATE_DIR" 2>/dev/null || [ ! -w "$STATE_DIR" ]; then
-    STATE_DIR="${TMPDIR:-/tmp}/server-monitor-$(id -u)"
-    mkdir -p "$STATE_DIR" 2>/dev/null
+# Do not reuse a predictable /tmp fallback or follow a pre-created symlink.
+if [ -L "$STATE_DIR" ] || ! mkdir -p -m 700 -- "$STATE_DIR" 2>/dev/null \
+        || [ "$(stat -c %u -- "$STATE_DIR")" != "$(id -u)" ] \
+        || ! chmod 700 -- "$STATE_DIR"; then
+    echo "monitor: приватный каталог состояния недоступен" >&2
+    exit 1
 fi
-chmod 700 "$STATE_DIR" 2>/dev/null
 STATE_FILE="$STATE_DIR/state-$(id -u)"
+if [ -L "$STATE_FILE" ] || { [ -e "$STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; }; then
+    echo "monitor: недопустимый файл состояния" >&2
+    exit 1
+fi
 HOSTNAME=$(hostname)
 
 # --- Пороги и цели по умолчанию (можно переопределить в monitor.local.conf) ---
@@ -130,33 +131,33 @@ curl_quote() {
 
 # Отправка во ВСЕ настроенные каналы (гибко, не завязано на один Telegram)
 notify() {
-    local msg="$1"
+    local msg="$1" delivered=0
 
     # 1) Telegram
     if [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_ID" ]; then
-        curl -s --max-time 15 -X POST \
+        if curl -fsS --max-time 15 -X POST \
             --config <(printf 'url = %s\n' "$(curl_quote "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage")") \
             --data-urlencode "chat_id=${OWNER_ID}" \
             --data-urlencode "text=${msg}" \
-            --data-urlencode "parse_mode=HTML" >/dev/null 2>&1
+            --data-urlencode "parse_mode=HTML" >/dev/null 2>&1; then delivered=1; fi
     fi
 
     # 2) ntfy (self-hosted; работает, даже когда Telegram недоступен)
     if [ -n "$NTFY_URL" ] && [ -n "$NTFY_TOPIC" ]; then
         local plain args
         plain=$(printf '%s' "$msg" | sed -E 's/<[^>]+>//g; s/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g')
-        args=(-s --max-time 15 -H "Title: Server Monitor" -H "Priority: high" -H "Tags: warning")
-        curl "${args[@]}" --config <(
+        args=(-fsS --max-time 15 -H "Title: Server Monitor" -H "Priority: high" -H "Tags: warning")
+        if curl "${args[@]}" --config <(
             printf 'url = %s\n' "$(curl_quote "${NTFY_URL%/}/${NTFY_TOPIC}")"
             [ -z "$NTFY_TOKEN" ] || printf 'header = %s\n' "$(curl_quote "Authorization: Bearer ${NTFY_TOKEN}")"
-        ) -d "${plain}" >/dev/null 2>&1
+        ) -d "${plain}" >/dev/null 2>&1; then delivered=1; fi
     fi
 
     # 3) Generic webhook (на будущее: интеграции/SaaS)
     if [ -n "$WEBHOOK_URL" ]; then
-        curl -s --max-time 15 -H "Content-Type: text/plain; charset=utf-8" \
+        if curl -fsS --max-time 15 -H "Content-Type: text/plain; charset=utf-8" \
             --data-binary "${msg}" \
-            --config <(printf 'url = %s\n' "$(curl_quote "$WEBHOOK_URL")") >/dev/null 2>&1
+            --config <(printf 'url = %s\n' "$(curl_quote "$WEBHOOK_URL")") >/dev/null 2>&1; then delivered=1; fi
     fi
 
     # 4) Email (работает, когда Telegram недоступен)
@@ -168,16 +169,17 @@ notify() {
             # Аутентифицированный релей через curl SMTP — не трогаем системный MTA,
             # обходит блокировку исходящего :25 и работает на любом сервере
             from="${SMTP_FROM:-$SMTP_USER}"
-            printf 'From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n' \
+            if printf 'From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n' \
                 "$from" "$ALERT_EMAIL" "$subject" "$plain" | \
             curl -s --max-time 25 --ssl-reqd "smtps://${SMTP_HOST}:${SMTP_PORT:-465}" \
                 --mail-from "$from" --mail-rcpt "$ALERT_EMAIL" \
                 --config <(printf 'user = %s\n' "$(curl_quote "${SMTP_USER}:${SMTP_PASS}")") \
-                -T - >/dev/null 2>&1
+                -T - >/dev/null 2>&1; then delivered=1; fi
         elif command -v mail >/dev/null 2>&1; then
-            printf '%s\n' "$plain" | mail -s "$subject" "$ALERT_EMAIL"
+            if printf '%s\n' "$plain" | mail -s "$subject" "$ALERT_EMAIL"; then delivered=1; fi
         fi
     fi
+    [ "$delivered" -eq 1 ]
 }
 
 # Антиспам: состояние по точному совпадению строки (fixed-string, whole-line)
@@ -214,6 +216,20 @@ matches_ignore() {
     done
     return 1
 }
+
+PENDING_FILE="$STATE_DIR/notification.pending"
+if [ -L "$PENDING_FILE" ] || { [ -e "$PENDING_FILE" ] && [ ! -f "$PENDING_FILE" ]; }; then
+    echo "monitor: недопустимая очередь доставки" >&2
+    exit 1
+fi
+if [ -f "$PENDING_FILE" ]; then
+    if notify "$(cat -- "$PENDING_FILE")"; then
+        rm -f -- "$PENDING_FILE"
+    else
+        echo "monitor: доставка не восстановилась; сообщение сохранено" >&2
+        exit 1
+    fi
+fi
 
 # --- Разделение ролей со сторожем -------------------------------------------
 #
@@ -546,7 +562,16 @@ if [ ${#SEND[@]} -gt 0 ]; then
         MSG+=$'\n'"<i>Это то, чего сторож не видит. Об остальном он доложит сам, с разбором и кнопками.</i>"
     fi
     MSG+=$'\n'"⏰ $(date '+%d.%m.%Y %H:%M')"
-    notify "$MSG"
+    pending_tmp=$(mktemp "$STATE_DIR/.notification.XXXXXX") || exit 1
+    chmod 600 "$pending_tmp"
+    printf '%s' "$MSG" > "$pending_tmp"
+    mv -f -- "$pending_tmp" "$PENDING_FILE"
+    if notify "$MSG"; then
+        rm -f -- "$PENDING_FILE"
+    else
+        echo "monitor: ни один канал не принял сообщение; повтор следующим проходом" >&2
+        exit 1
+    fi
 fi
 
 # Суточного обнуления состояния здесь больше нет. Оно задумывалось как уборка

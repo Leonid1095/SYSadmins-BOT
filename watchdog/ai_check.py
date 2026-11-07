@@ -34,7 +34,8 @@ async def probe(spec, options):
         return None, f"неизвестный провайдер: {spec.get('provider')}"
     provider = spec.get("provider")
     try:
-        text, _meta = await handler(spec, QUESTION, options)
+        text, _meta = await asyncio.wait_for(
+            handler(spec, QUESTION, options), timeout=options.timeout_sec)
         # Проба — это настоящий запрос, значит её результат честно записывается
         # в состояние: провайдер, который ожил (например, после верификации
         # Anthropic), сразу становится доступен запасным, без правки конфигурации.

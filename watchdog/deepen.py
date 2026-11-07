@@ -8,7 +8,7 @@
 модель, начитавшаяся содержимого логов.
 
 Всё собранное складывается в каталог инцидента файлами. Аналитику остаётся
-Read по этому каталогу — инструмент, которым нельзя ничего сделать.
+получить очищенный текст этих файлов без файловых инструментов.
 
 Содержимое логов недоверенное: в nginx и fail2ban строки пишет тот, кто ломится
 снаружи. Здесь мы их не интерпретируем, только сохраняем, а аналитик предупреждён
@@ -62,7 +62,7 @@ def _capture(cmd, timeout=CMD_TIMEOUT):
 # --- Сборщики по типам событий ---------------------------------------------
 
 def _unit_context(name):
-    if not UNIT_RE.match(name):
+    if not UNIT_RE.fullmatch(name):
         return None
     return {
         f"unit-{name}-status.txt": _capture(
@@ -73,7 +73,7 @@ def _unit_context(name):
 
 
 def _container_context(name):
-    if not CONTAINER_RE.match(name):
+    if not CONTAINER_RE.fullmatch(name):
         return None
     return {
         f"container-{name}-logs.txt": _capture(
@@ -98,7 +98,7 @@ def _civ4_context(room):
     Ничего не запускаем и не трогаем: только читаем то, что агент комнат уже
     собрал, и отдаём аналитику как данные.
     """
-    if not CIV4_ROOM_RE.match(room):
+    if not CIV4_ROOM_RE.fullmatch(room):
         return None
     base = os.path.join(CIV4_ROOMS_DIR, room)
     log_dir = os.path.join(base, "log")
@@ -277,8 +277,8 @@ def deepen(events, context_dir):
     Каждый сборщик вызывается не более раза на цель: три события об одном
     контейнере не должны трижды тянуть его логи.
     """
-    os.makedirs(context_dir, mode=0o770, exist_ok=True)
-    os.chmod(context_dir, 0o2770)   # makedirs режется umask, chmod — нет
+    os.makedirs(context_dir, mode=0o750, exist_ok=True)
+    os.chmod(context_dir, 0o2750)   # бот читает, заменять файлы не может
     written, seen = [], set()
 
     for event in events:

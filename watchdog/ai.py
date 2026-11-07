@@ -7,11 +7,8 @@
 
 Что важно сохранить:
 
-* **Граница read-only.** У Anthropic — `Read`/`Grep`/`Glob` и запрет всего
-  остального (настройки в `sandbox.py`). У MiniMax и у OpenAI-совместимого
-  адреса инструментов нет вообще: содержимое каталога инцидента подкладывает
-  наш код. Модель в этом случае физически не может ни прочитать файл сама, ни
-  что-то выполнить.
+* **Инструментов нет у всех провайдеров.** Наш код передаёт очищенные,
+  ограниченные по размеру файлы инцидента. cwd не считается песочницей.
 * **Одна попытка разбора.** Запрос идёт по цепочке: отказал первый провайдер —
   берётся следующий. В отчёт попадает, кто именно ответил. Раньше отказ
   Anthropic означал «разбора нет», и владелец оставался с голыми событиями.
@@ -32,24 +29,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ai_config  # noqa: E402
 import sandbox    # noqa: E402
+import safe_files  # noqa: E402
 
 # ── Сборка содержимого инцидента для провайдеров без инструментов ──────────
 
 MAX_FILE_CHARS = 24_000
 MAX_TOTAL_CHARS = 120_000
 MAX_FILES = 40
+AI_TOTAL_TIMEOUT = 600
 
 # Токены и ключи в логах — в модель им не надо, а в переписке владельцу тем
 # более. Схема та же, что у сторожа PLGamesBot (`watch_notify.py`).
 _SECRET = re.compile(
-    r"(oauth:|bearer\s+|(?:access_|refresh_)?token[\"']?\s*[=:]\s*[\"']?|key=|secret=|password=)"
+    r"((?:authorization|(?:access_|refresh_)?token|(?:api_|secret_|private_)?key|"
+    r"secret|password|passwd)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?)"
     r"[^\s\"'&,;}]+", re.I)
-_BOT_TOKEN = re.compile(r"bot\d{6,}:[\w-]{20,}")
+_BOT_TOKEN = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}")
 _LONG = re.compile(r"[A-Za-z0-9_\-+/=]{40,}")
+_USERINFO = re.compile(r"(https?://)[^/\s@]+@", re.I)
 
 
 def scrub(text: str) -> str:
     text = _BOT_TOKEN.sub("bot…", text)
+    text = _USERINFO.sub(r"\1[скрыто]@", text)
+    text = re.sub(r"(?i)(bearer\s+)[^\s\"'&,;}]+", r"\1…", text)
     text = _SECRET.sub(r"\1…", text)
     return _LONG.sub("…", text)
 
@@ -60,17 +63,17 @@ def _incident_files(cwd: str) -> list[str]:
     ordered = []
     for name in ("events.json", "facts.json", "verdict.json"):
         path = os.path.join(root, name)
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not os.path.islink(path):
             ordered.append(path)
     context = os.path.join(root, "context")
-    if os.path.isdir(context):
+    if os.path.isdir(context) and not os.path.islink(context):
         try:
             names = sorted(os.listdir(context))
         except OSError:
             names = []
         for name in names:
             path = os.path.join(context, name)
-            if os.path.isfile(path):
+            if os.path.isfile(path) and not os.path.islink(path):
                 ordered.append(path)
     return ordered[:MAX_FILES]
 
@@ -85,12 +88,10 @@ def bundle_incident(cwd: str) -> str:
     parts, used = [], 0
     for path in _incident_files(root):
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read(MAX_FILE_CHARS)
-        except OSError:
+            # No symlinks/FIFOs/devices. Large logs are bounded by the collector.
+            text = safe_files.read_text(path, MAX_FILE_CHARS, truncate=True)
+        except (OSError, ValueError):
             continue
-        if len(text) > MAX_FILE_CHARS:
-            text = text[:MAX_FILE_CHARS] + "\n… (файл обрезан)"
         rel = os.path.relpath(path, root)
         block = f"<<<FILE:{rel}>>>\n{scrub(text)}\n<<<END>>>"
         if used + len(block) > MAX_TOTAL_CHARS:
@@ -110,7 +111,7 @@ def _schema_hint(schema: dict) -> str:
 # ── Провайдеры ──────────────────────────────────────────────────────────────
 
 async def _anthropic(spec, prompt, options):
-    """Claude Agent SDK — как раньше: подписка владельца, Read/Grep/Glob."""
+    """Claude Agent SDK — как раньше: подписка владельца, очищенным bundle без инструментов."""
     from claude_agent_sdk import (  # ленивый импорт: SDK нужен не всем
         AssistantMessage,
         ClaudeAgentOptions,
@@ -132,6 +133,7 @@ async def _anthropic(spec, prompt, options):
 
     sdk_options = ClaudeAgentOptions(
         system_prompt=system_prompt,
+        tools=[],
         allowed_tools=sandbox.ALLOWED_TOOLS,
         disallowed_tools=sandbox.DISALLOWED_TOOLS,
         permission_mode="dontAsk",
@@ -139,10 +141,13 @@ async def _anthropic(spec, prompt, options):
         model=model,
         max_turns=options.max_turns,
         setting_sources=[],
+        strict_mcp_config=True,
+        mcp_servers={},
     )
 
     chunks, meta = [], {}
-    async for message in query(prompt=prompt, options=sdk_options):
+    payload = bundle_incident(options.cwd) + "\n\n" + scrub(prompt)
+    async for message in query(prompt=payload, options=sdk_options):
         if isinstance(message, AssistantMessage):
             for block in message.content:
                 if isinstance(block, TextBlock):
@@ -170,7 +175,7 @@ async def _minimax(spec, prompt, options):
     payload = "\n\n".join([
         options.system_prompt,
         bundle_incident(options.cwd),
-        prompt,
+        scrub(prompt),
     ])
 
     env = dict(os.environ)
@@ -203,6 +208,9 @@ async def _minimax(spec, prompt, options):
             json.dump(options.output_schema, f, ensure_ascii=False)
 
     async def run_once(use_schema):
+        # A failed schema attempt must not leave an old answer for its retry.
+        with open(out_file, "w", encoding="utf-8"):
+            pass
         cmd = build_cmd(schema_file if use_schema else None)
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=options.cwd, env=env,
@@ -212,9 +220,13 @@ async def _minimax(spec, prompt, options):
         try:
             raw, _ = await asyncio.wait_for(proc.communicate(payload.encode()),
                                             timeout + 30)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise RuntimeError(f"MiniMax не ответил за {timeout} с")
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise RuntimeError(f"MiniMax не ответил за {timeout} с") from exc
         stdout = raw.decode(errors="replace") if raw else ""
         try:
             with open(out_file, encoding="utf-8") as f:
@@ -267,7 +279,7 @@ async def _openai(spec, prompt, options):
     system_prompt = options.system_prompt
     if options.output_schema:
         system_prompt += _schema_hint(options.output_schema)
-    payload = bundle_incident(options.cwd) + "\n\n" + prompt
+    payload = bundle_incident(options.cwd) + "\n\n" + scrub(prompt)
     body = {
         "model": spec.get("model") or options.model,
         "messages": [
@@ -373,7 +385,7 @@ def _mark(health: dict, provider: str, ok: bool, error: str = "",
     else:
         record["ok"] = False
         record["last_fail"] = int(now)
-        record["last_error"] = error[:300]
+        record["last_error"] = scrub(error)[:300]
         record["cooldown_until"] = int(now + cooldown_sec)
     health[provider] = record
     _write_health(health)
@@ -425,8 +437,9 @@ async def run(prompt, options):
         skipped = []
 
     failed = []
+    deadline = time.monotonic() + AI_TOTAL_TIMEOUT
 
-    for spec in specs:
+    for position, spec in enumerate(specs):
         handler = PROVIDERS.get(spec.get("provider"))
         if handler is None:
             failed.append(f"{spec.get('provider')}: неизвестный провайдер")
@@ -451,9 +464,19 @@ async def run(prompt, options):
             base_url=spec.get("base_url"), api_key_env=spec.get("api_key_env"),
         )
         try:
-            text, meta = await handler(spec, prompt, provider_options)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Общий бюджет времени AI исчерпан")
+            # Reserve part of the remaining budget for the fallback provider.
+            reserve = min(60 * (len(specs) - position - 1), remaining / 2)
+            timeout = min(provider_options.timeout_sec, remaining - reserve)
+            provider_options = replace(provider_options, timeout_sec=timeout)
+            text, meta = await asyncio.wait_for(
+                handler(spec, prompt, provider_options), timeout=timeout)
+            if not isinstance(text, str) or not text.strip() or (meta or {}).get("is_error"):
+                raise RuntimeError("Провайдер не вернул успешный текстовый ответ")
         except Exception as exc:  # провайдер не ответил — идём к следующему
-            message = f"{type(exc).__name__}: {exc}"
+            message = scrub(f"{type(exc).__name__}: {exc}")
             failed.append(f"{spec.get('provider')}/{spec.get('model')}: {message}")
             _mark(health, spec.get("provider"), ok=False, error=message,
                   cooldown_sec=_cooldown_sec(spec))

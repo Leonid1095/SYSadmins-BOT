@@ -6,7 +6,7 @@ Telegram просто проваливался в пустоту, потому �
 диалога добавления сервера не обрабатывал вовсе.
 
 Что здесь НЕ появляется. Ни одного нового полномочия. Тот же каталог инцидента
-рабочим каталогом, те же `Read`/`Grep`/`Glob` из `sandbox.py`, тот же пустой
+рабочим каталогом, те же отсутствие инструментов из `sandbox.py`, тот же пустой
 `setting_sources`. Модель получает не права, а ходы. Поэтому диалог и сделан
 первым: пользы много, граница безопасности не двигается.
 
@@ -50,12 +50,14 @@ Telegram просто проваливался в пустоту, потому �
 
 import asyncio
 import json
+import fcntl
 import os
 import re
 import time
 from datetime import datetime, timezone
 
 import sandbox
+import safe_files
 from ai import run as ai_run
 
 MAX_TURNS = int(os.environ.get("WATCHDOG_ASK_TURNS", "8"))
@@ -70,7 +72,7 @@ MAX_PER_DAY = int(os.environ.get("WATCHDOG_ASK_PER_DAY", "40"))
 HISTORY_DEPTH = 6
 
 MAX_QUESTION_LEN = 1000
-LOCK_STALE_SECONDS = 300
+ANSWER_TIMEOUT = 120
 
 SYSTEM_PROMPT = f"""\
 Ты — сторож сервера. Ты уже разобрал этот инцидент и прислал владельцу вердикт.
@@ -124,7 +126,7 @@ def _record(incident_dir, entry):
     try:
         with open(_dialogue_path(incident_dir), "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        os.chmod(_dialogue_path(incident_dir), 0o660)  # пишет бот, читает сторож
+        os.chmod(_dialogue_path(incident_dir), 0o640)  # пишет бот, читает сторож
     except OSError:
         pass
 
@@ -134,58 +136,52 @@ def _day_counter_path(incident_dir):
     return os.path.join(os.path.dirname(incident_dir.rstrip("/")), ".ask-quota.json")
 
 
-def _check_and_bump_daily_quota(incident_dir):
-    path = _day_counter_path(incident_dir)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    used = data.get(today, 0) if data.get("day") == today else 0
-    if used >= MAX_PER_DAY:
-        raise AskError(
-            f"На сегодня лимит вопросов исчерпан ({MAX_PER_DAY}). "
-            "Так подписка не расходуется на переписку целиком. "
-            "Ограничение снимается в полночь по UTC.")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"day": today, today: used + 1}, f)
-        os.chmod(path, 0o660)
-    except OSError:
-        pass
-
-
 class _Lock:
-    """Не даёт запустить два аналитика на один каталог инцидента."""
+    """Kernel lock, released on exit/crash; never evict a live worker's lock."""
 
     def __init__(self, incident_dir):
         self.path = os.path.join(incident_dir, ".ask.lock")
+        self.fd = None
 
     def __enter__(self):
         try:
-            age = time.time() - os.path.getmtime(self.path)
-            if age < LOCK_STALE_SECONDS:
-                raise AskError("Предыдущий вопрос ещё обрабатывается — подождите.")
-            os.unlink(self.path)          # замок протух, прошлый заход не дожил
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o660)
-            os.close(fd)
-        except FileExistsError:
-            raise AskError("Предыдущий вопрос ещё обрабатывается — подождите.")
-        except OSError:
-            pass                          # без замка хуже, но не смертельно
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o640)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            raise AskError("Предыдущий вопрос ещё обрабатывается или замок недоступен.") from exc
         return self
 
     def __exit__(self, *exc):
+        os.close(self.fd)
+        self.fd = None
+
+
+def _check_and_bump_daily_quota(incident_dir):
+    path = _day_counter_path(incident_dir)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # All incidents share this counter. A second worker must not lose increments.
+    with _Lock(os.path.dirname(incident_dir.rstrip("/"))):
         try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            data = safe_files.read_json(path)
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as exc:
+            raise AskError("Счётчик вопросов недоступен — обратитесь к администратору.") from exc
+        if not isinstance(data, dict):
+            raise AskError("Повреждён счётчик вопросов.")
+        used = data.get(today, 0) if data.get("day") == today else 0
+        if type(used) is not int or used < 0:
+            raise AskError("Повреждён счётчик вопросов.")
+        if used >= MAX_PER_DAY:
+            raise AskError(f"На сегодня лимит вопросов исчерпан ({MAX_PER_DAY}). "
+                           "Ограничение снимается в полночь по UTC.")
+        try:
+            safe_files.atomic_json(path, {"day": today, today: used + 1})
+        except OSError as exc:
+            raise AskError("Не удалось сохранить лимит вопросов.") from exc
 
 
 def _build_prompt(question, past):
@@ -208,19 +204,22 @@ async def _run(incident_dir, prompt):
     # модель и стоить дороже самого инцидента.
     options = sandbox.options(cwd=incident_dir, system_prompt=SYSTEM_PROMPT,
                               max_turns=MAX_TURNS, tier="normal")
-    text, _meta = await ai_run(prompt=prompt, options=options)
+    text, _meta = await asyncio.wait_for(
+        ai_run(prompt=prompt, options=options), timeout=ANSWER_TIMEOUT)
     return text.strip()
 
 
 def _validate(incident_dir, question):
     """Общие проверки. Делаются на обеих сторонах: бот отвечает владельцу сразу,
     а служба не доверяет тому, что получила через файл."""
-    question = (question or "").strip()
+    if not isinstance(question, str):
+        raise AskError("Вопрос должен быть текстом.")
+    question = question.strip()
     if not question:
         raise AskError("Пустой вопрос.")
     if len(question) > MAX_QUESTION_LEN:
         raise AskError(f"Вопрос длиннее {MAX_QUESTION_LEN} символов — сократите.")
-    if not os.path.isdir(incident_dir):
+    if not os.path.isdir(incident_dir) or os.path.islink(incident_dir):
         raise AskError("Происшествие не найдено — возможно, оно уже устарело и удалено.")
     if len(history(incident_dir)) >= MAX_PER_INCIDENT:
         raise AskError(
@@ -235,19 +234,17 @@ def ask(incident_dir, question):
     Бот эту функцию не вызывает: у него нет credentials подписки.
     """
     question = _validate(incident_dir, question)
-    _check_and_bump_daily_quota(incident_dir)
-    past = history(incident_dir)
-
     with _Lock(incident_dir):
+        question = _validate(incident_dir, question)
+        _check_and_bump_daily_quota(incident_dir)
+        past = history(incident_dir)
         try:
             answer = asyncio.run(_run(incident_dir, _build_prompt(question, past)))
         except Exception as exc:
-            raise AskError(f"Аналитик не ответил: {type(exc).__name__}: {exc}")
-
-    if not answer:
-        raise AskError("Аналитик промолчал. Попробуйте переформулировать вопрос.")
-
-    _record(incident_dir, {"q": question, "a": answer})
+            raise AskError(f"Аналитик не ответил: {type(exc).__name__}: {exc}") from exc
+        if not answer:
+            raise AskError("Аналитик промолчал. Попробуйте переформулировать вопрос.")
+        _record(incident_dir, {"q": question, "a": answer})
     return answer
 
 
@@ -270,10 +267,10 @@ def _incident_dir(incident_id):
     Служба не доверяет тому, что пришло файлом, даже от бота: имя проверяется
     формой, иначе до файловой системы дошло бы что угодно.
     """
-    if not INCIDENT_RE.match(incident_id or ""):
+    if not isinstance(incident_id, str) or not INCIDENT_RE.fullmatch(incident_id):
         raise AskError("Не понял, о каком происшествии речь.")
     path = os.path.join(INCIDENTS_DIR, incident_id)
-    if not os.path.isdir(path):
+    if not os.path.isdir(path) or os.path.islink(path):
         raise AskError("Это происшествие уже удалено — они хранятся две недели.")
     return path
 
@@ -288,12 +285,7 @@ def submit(incident_dir, question):
     try:
         os.makedirs(ASK_DIR, mode=0o770, exist_ok=True)
         path = os.path.join(ASK_DIR, f"{token}.request")
-        tmp = path + ".tmp"
-        # Через временный файл: служба не должна увидеть половину заявки.
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.chmod(tmp, 0o660)
-        os.replace(tmp, path)
+        safe_files.atomic_json(path, payload, mode=0o660)
     except OSError as exc:
         raise AskError(f"Не удалось передать вопрос сторожу: {exc}")
     return token
@@ -305,9 +297,10 @@ def collect(token):
         return None
     path = os.path.join(ASK_DIR, f"{token}.response")
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        data = safe_files.read_json(path, limit=65536)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
         return None
     if data.get("error"):
         raise AskError(data["error"])
@@ -346,18 +339,24 @@ def serve():
         if not name.endswith(".request"):
             continue
         token = name[:-len(".request")]
-        if not TOKEN_RE.match(token):
-            continue
         request = os.path.join(ASK_DIR, name)
+        if not TOKEN_RE.fullmatch(token):
+            try:
+                os.unlink(request)  # invalid *.request would retrigger the path forever
+            except OSError:
+                pass
+            continue
         try:
-            with open(request, encoding="utf-8") as f:
-                payload = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            payload = safe_files.read_json(request)
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
             payload = {}
         try:
-            os.unlink(request)       # снимаем заявку до работы: не зациклимся
+            os.unlink(request)
         except OSError:
-            pass
+            # Never run an unconsumed request on every activation.
+            continue
 
         try:
             incident_dir = _incident_dir(payload.get("incident"))
@@ -369,9 +368,7 @@ def serve():
 
         try:
             path = os.path.join(ASK_DIR, f"{token}.response")
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False)
-            os.chmod(path, 0o660)
+            safe_files.atomic_json(path, result, mode=0o640)
         except OSError:
             pass
         answered += 1

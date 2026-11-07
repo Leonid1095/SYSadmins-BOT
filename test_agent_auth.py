@@ -112,13 +112,14 @@ class AgentAuthTest(unittest.TestCase):
             self.cache.check_and_store(os.urandom(16).hex())
         self.assertLessEqual(len(self.cache._seen), self.cache.MAX_ENTRIES)
 
-    def test_переполнение_кэша_выбрасывает_самые_старые(self):
+    def test_переполнение_кэша_сохраняет_свежие_nonce(self):
         """Вытесняются те, чьи подписи и так ближе всех к истечению."""
         свежий = os.urandom(16).hex()
         self.cache.check_and_store(свежий, now=time.time())
         for _ in range(self.cache.MAX_ENTRIES * 2):
             self.cache.check_and_store(os.urandom(16).hex(), now=time.time() + 1)
-        self.assertNotIn(свежий, self.cache._seen)
+        self.assertIn(свежий, self.cache._seen)
+        self.assertFalse(self.cache.check_and_store(свежий))
         self.assertLessEqual(len(self.cache._seen), self.cache.MAX_ENTRIES)
 
     def test_чужой_nonce_не_вытесняет_настоящий_до_проверки_подписи(self):

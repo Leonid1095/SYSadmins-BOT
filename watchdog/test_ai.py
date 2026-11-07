@@ -160,7 +160,7 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("ALLOWED_TOOLS", inspect.getsource(ai._anthropic))
 
     def test_текст_про_доступ_разный_у_разных_провайдеров(self):
-        self.assertIn("Read и Grep", sandbox.access_text("anthropic"))
+        self.assertEqual(sandbox.access_text("anthropic"), sandbox.ACCESS_INLINE)
         self.assertNotIn("Read и Grep", sandbox.access_text("minimax"))
         self.assertIn("<<<FILE:", sandbox.access_text("minimax"))
 
@@ -179,7 +179,9 @@ class FallbackTest(HealthIsolationMixin, unittest.TestCase):
     """Отказ одного провайдера не должен оставлять владельца без разбора."""
 
     def _options(self, tmp):
-        return sandbox.options(cwd=tmp, system_prompt="x", max_turns=1)
+        options = sandbox.options(cwd=tmp, system_prompt="x", max_turns=1)
+        options.provider = "minimax"
+        return options
 
     def test_сломанный_первый_не_мешает_второму(self):
         calls = []
@@ -229,6 +231,7 @@ class FallbackTest(HealthIsolationMixin, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             options = sandbox.options(cwd=tmp, system_prompt="x", max_turns=1,
                                       model="сильная-модель", tier="crit")
+            options.provider = "minimax"
             with mock.patch.dict(ai.PROVIDERS, {"minimax": spy}):
                 with mock.patch.object(ai_config, "chain", return_value=[
                     {"provider": "minimax", "model": "обычная"},
@@ -341,6 +344,7 @@ class ProviderModelTest(HealthIsolationMixin, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             options = sandbox.options(cwd=tmp, system_prompt="x", max_turns=1,
                                       model="модель-основного")
+            options.provider = "minimax"
             with mock.patch.dict(ai.PROVIDERS, {"anthropic": spy}):
                 with mock.patch.object(ai_config, "chain", return_value=[
                     {"provider": "minimax", "model": "m1"},

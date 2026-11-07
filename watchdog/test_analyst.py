@@ -105,7 +105,7 @@ class ChooseModelTest(unittest.TestCase):
         path = os.path.join(self.tmp.name, analyst.BUDGET_FILE)
         with open(path, "w", encoding="utf-8") as f:
             f.write("не json")
-        self.assertTrue(analyst.choose_model(CRIT)["upgraded"])
+        self.assertFalse(analyst.choose_model(CRIT)["upgraded"])
 
     def test_уточняющие_вопросы_остаются_на_обычной_модели(self):
         """Диалог берёт песочницу без указания модели — значит базовую.

@@ -103,6 +103,11 @@ def _run(cmd, timeout=CMD_TIMEOUT):
     return r.stdout
 
 
+class _NoAgentRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Collector:
     """Собирает факты, складывая ошибки детекторов рядом с результатами."""
 
@@ -399,23 +404,30 @@ class Collector:
         запоминая, что сработало: это половина ответа на вопрос «почему молчит».
         """
         entry = {"ip": ip}
+        try:
+            url = agent_auth.status_url(ip)
+        except ValueError as exc:
+            return dict(entry, reachable=False, error=str(exc))
         proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
         routes = [("напрямую",
-                   urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                   urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoAgentRedirect()),
                    REMOTE_DIRECT_TIMEOUT)]
         if proxy:
             routes.append(("через прокси",
                            urllib.request.build_opener(urllib.request.ProxyHandler(
-                               {"http": proxy, "https": proxy})),
+                               {"http": proxy, "https": proxy}), _NoAgentRedirect()),
                            REMOTE_PROXY_TIMEOUT))
 
         problems = []
         for label, opener, timeout in routes:
             headers = agent_auth.build_headers(key, "GET", "/status")
-            req = urllib.request.Request(f"http://{ip}:5000/status", headers=headers)
+            req = urllib.request.Request(url, headers=headers)
             try:
                 with opener.open(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode())
+                    raw = resp.read(65537)
+                    if len(raw) > 65536:
+                        raise ValueError("Ответ агента слишком большой")
+                    data = agent_auth.validate_status(json.loads(raw.decode()))
             except urllib.error.HTTPError as exc:
                 # Ответить кодом ошибки может не только агент, но и посредник:
                 # мост отдаёт 503, когда сам не смог дотянуться до цели. Раньше
@@ -432,7 +444,7 @@ class Collector:
                 except Exception:
                     pass
 
-                if not isinstance(payload, dict) or "error" not in payload:
+                if not agent_auth.is_agent_error(exc.code, payload):
                     problems.append(f"{label}: посредник ответил {exc.code}, "
                                     "до агента запрос не дошёл")
                     continue

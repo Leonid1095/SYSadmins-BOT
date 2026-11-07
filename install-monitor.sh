@@ -10,7 +10,7 @@
 # С резервным каналом ntfy:
 #   ... --ntfy-url http://ntfy.example.com --ntfy-topic server-alerts
 # ============================================================
-set -e
+set -euo pipefail
 
 REPO_RAW="https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT/main"
 INSTALL_DIR="/opt/server-monitor"
@@ -18,6 +18,11 @@ TOKEN="${TELEGRAM_TOKEN:-}"; OWNER="${OWNER_ID:-}"
 NTFY_URL="${NTFY_URL:-}"; NTFY_TOPIC="${NTFY_TOPIC:-}"; NTFY_TOKEN="${NTFY_TOKEN:-}"
 
 while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --token-file|--ntfy-token-file|--owner|--ntfy-url|--ntfy-topic|--dir)
+            [ "$#" -ge 2 ] && [[ "$2" != --* ]] \
+                || { echo "Параметру $1 нужно значение" >&2; exit 1; } ;;
+    esac
     case "$1" in
         --token|--ntfy-token)
             echo "Секрет в аргументе виден в ps. Используйте TELEGRAM_TOKEN/NTFY_TOKEN или --token-file/--ntfy-token-file." >&2
@@ -40,6 +45,14 @@ fi
 if [ -n "$TOKEN" ] && [ -z "$OWNER" ]; then
     echo "❌ С Telegram обязателен --owner (ваш Telegram id)"; exit 1
 fi
+
+# Paths appear in root crontab, values in sourced shell files: validate first.
+[[ "$INSTALL_DIR" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ "$INSTALL_DIR" != / ]] \
+    || { echo "Недопустимый каталог установки" >&2; exit 1; }
+for VALUE in "$TOKEN" "$OWNER" "$NTFY_URL" "$NTFY_TOPIC" "$NTFY_TOKEN"; do
+    [[ "$VALUE" != *$'\n'* && "$VALUE" != *$'\r'* ]] \
+        || { echo "Параметры не должны содержать перевод строки" >&2; exit 1; }
+done
 
 # Зависимости
 command -v curl    >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq curl; }
@@ -66,8 +79,8 @@ umask 077
 chmod 600 "$ENV_FILE"
 chown root:root "$ENV_FILE"
 {
-    [ -n "$TOKEN" ] && echo "TELEGRAM_TOKEN=$TOKEN"
-    [ -n "$OWNER" ] && echo "OWNER_ID=$OWNER"
+    [ -n "$TOKEN" ] && printf 'TELEGRAM_TOKEN=%q\n' "$TOKEN"
+    [ -n "$OWNER" ] && printf 'OWNER_ID=%q\n' "$OWNER"
 } >> "$ENV_FILE"
 
 # Подчищаем наследие прежних установок: там токен лежал прямо в config.py.
@@ -79,9 +92,9 @@ fi
 # monitor.local.conf (создаём один раз, не затираем существующий)
 if [ ! -f "$INSTALL_DIR/monitor.local.conf" ]; then
     {
-        [ -n "$NTFY_URL" ]   && echo "NTFY_URL=\"$NTFY_URL\""
-        [ -n "$NTFY_TOPIC" ] && echo "NTFY_TOPIC=\"$NTFY_TOPIC\""
-        [ -n "$NTFY_TOKEN" ] && echo "NTFY_TOKEN=\"$NTFY_TOKEN\""
+        [ -n "$NTFY_URL" ]   && printf 'NTFY_URL=%q\n' "$NTFY_URL"
+        [ -n "$NTFY_TOPIC" ] && printf 'NTFY_TOPIC=%q\n' "$NTFY_TOPIC"
+        [ -n "$NTFY_TOKEN" ] && printf 'NTFY_TOKEN=%q\n' "$NTFY_TOKEN"
         echo '# ENDPOINTS=("https://ваш-домен")'
         echo '# CRITICAL_SERVICES="nginx postgresql docker fail2ban ssh"'
     } > "$INSTALL_DIR/monitor.local.conf"
@@ -93,6 +106,6 @@ CRON_LINE="*/5 * * * * $INSTALL_DIR/monitor.sh >> /var/log/server-monitor.log 2>
 ( crontab -l 2>/dev/null | grep -vF "$INSTALL_DIR/monitor.sh"; echo "$CRON_LINE" ) | crontab -
 
 echo "✅ Установлено. Тестовый прогон (если найдёт проблему — придёт алерт):"
-"$INSTALL_DIR/monitor.sh" || true
+"$INSTALL_DIR/monitor.sh"
 echo "✅ Готово. Cron: $CRON_LINE"
 echo "   Правьте пороги/эндпоинты в $INSTALL_DIR/monitor.local.conf"

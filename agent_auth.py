@@ -20,6 +20,9 @@ import hashlib
 import hmac
 import os
 import time
+import threading
+import ipaddress
+import math
 
 SIGNATURE_HEADER = "X-Signature"
 TIMESTAMP_HEADER = "X-Timestamp"
@@ -69,7 +72,7 @@ class NonceCache:
     Размер ограничен жёстко. Чистки по возрасту недостаточно: поток запросов
     успевает набить кэш быстрее, чем записи стареют, и агент выел бы память —
     то есть отказ в обслуживании ценой одного цикла curl. При переполнении
-    выбрасываем самые старые: их подписи и так ближе всех к истечению.
+    отклоняем новые до истечения старых: вытеснение открыло бы окно повтора.
     """
 
     MAX_ENTRIES = 4096
@@ -77,22 +80,23 @@ class NonceCache:
     def __init__(self, window=MAX_SKEW_SECONDS):
         self.window = window
         self._seen = {}
+        self._lock = threading.Lock()
 
     def _make_room(self, cutoff):
         self._seen = {k: v for k, v in self._seen.items() if v >= cutoff}
-        if len(self._seen) >= self.MAX_ENTRIES:
-            keep = sorted(self._seen.items(), key=lambda kv: kv[1])
-            self._seen = dict(keep[-(self.MAX_ENTRIES // 2):])
 
     def check_and_store(self, nonce, now=None):
         now = now if now is not None else time.time()
         cutoff = now - self.window * 2
-        if len(self._seen) >= self.MAX_ENTRIES:
-            self._make_room(cutoff)
-        if self._seen.get(nonce, 0) >= cutoff:
-            return False
-        self._seen[nonce] = now
-        return True
+        with self._lock:
+            if len(self._seen) >= self.MAX_ENTRIES:
+                self._make_room(cutoff)
+            if nonce in self._seen and self._seen[nonce] >= cutoff:
+                return False
+            if len(self._seen) >= self.MAX_ENTRIES:
+                return False  # fail closed; never reopen a replay window
+            self._seen[nonce] = now
+            return True
 
 
 def verify(secret, method, path, headers, nonce_cache, now=None):
@@ -109,6 +113,8 @@ def verify(secret, method, path, headers, nonce_cache, now=None):
     if not (timestamp and nonce and provided):
         return False, "запрос не подписан"
 
+    if not isinstance(timestamp, str) or len(timestamp) > 12:
+        return False, "некорректная метка времени"
     try:
         ts = int(timestamp)
     except ValueError:
@@ -119,6 +125,9 @@ def verify(secret, method, path, headers, nonce_cache, now=None):
     if len(nonce) != NONCE_BYTES * 2 or not all(c in "0123456789abcdef" for c in nonce):
         return False, "некорректный nonce"
 
+    if (not isinstance(provided, str) or len(provided) != 64
+            or any(c not in "0123456789abcdef" for c in provided)):
+        return False, "некорректная подпись"
     expected = sign(secret, method, path, ts, nonce)
     if not hmac.compare_digest(expected, provided):
         return False, "подпись не совпала"
@@ -129,3 +138,58 @@ def verify(secret, method, path, headers, nonce_cache, now=None):
         return False, "повтор запроса"
 
     return True, ""
+
+
+def status_url(ip):
+    """Only literal public IPv4 is accepted, even when reading a saved entry."""
+    try:
+        address = ipaddress.IPv4Address(ip)
+    except (ipaddress.AddressValueError, TypeError) as exc:
+        raise ValueError("Некорректный адрес агента") from exc
+    if not address.is_global:
+        raise ValueError("Агент должен иметь публичный IPv4")
+    return f"http://{address}:5000/status"
+
+
+def validate_status(data):
+    """Reject malformed/non-finite metrics before renderers or detectors see them."""
+    if not isinstance(data, dict):
+        raise ValueError("Ответ агента должен быть JSON-объектом")
+
+    def number(value, low=0, high=100):
+        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+            raise ValueError("Некорректное значение метрики агента")
+
+    number(data.get("cpu"))
+    for key in ("memory", "disk"):
+        row = data.get(key)
+        if not isinstance(row, dict):
+            raise ValueError("Нет метрик памяти/диска")
+        number(row.get("percent"))
+        for field in ("total", "used"):
+            if field in row and (not isinstance(row[field], (int, float, str))
+                                 or len(str(row[field])) > 32):
+                raise ValueError("Некорректный размер памяти/диска")
+    if data.get("cpu_temp") is not None:
+        number(data["cpu_temp"], -50, 200)
+    if data.get("gpu") is not None:
+        gpu = data["gpu"]
+        if not isinstance(gpu, dict) or not isinstance(gpu.get("name"), str) or len(gpu["name"]) > 256:
+            raise ValueError("Некорректные данные GPU")
+        number(gpu.get("load"))
+        number(gpu.get("temp"), -50, 200)
+    return data
+
+
+def is_agent_error(status, payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("error"), str):
+        return False
+    if status == 503:
+        return payload["error"] == "SECRET_KEY is not configured on the agent"
+    if status == 403:
+        return payload["error"] in {
+            "запрос не подписан", "некорректная метка времени",
+            "подпись просрочена или из будущего", "некорректный nonce",
+            "некорректная подпись", "подпись не совпала", "повтор запроса",
+        }
+    return False

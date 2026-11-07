@@ -12,9 +12,12 @@ root-хелпер, который заново всё проверит. Поэт
 """
 
 import html
+import re
+import time
+import safe_files
+from ai import scrub
 import json
 import os
-import re
 import sys
 import urllib.error
 import urllib.parse
@@ -123,9 +126,12 @@ def api_call(token, method, payload):
         with _proxy_opener().open(req, timeout=TIMEOUT) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
-        return json.loads(exc.read().decode() or "{}")
+        try:
+            return json.loads(exc.read(65536).decode() or "{}")
+        except (ValueError, UnicodeError):
+            return {"ok": False, "description": f"Telegram HTTP {exc.code}"}
     except Exception as exc:
-        return {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "description": scrub(f"{type(exc).__name__}: {exc}")}
 
 
 def render(result):
@@ -198,38 +204,74 @@ def keyboard(result):
     return {"inline_keyboard": rows} if rows else None
 
 
+PENDING_DIR = os.path.join(os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog"),
+                           "pending-notifications")
+PENDING_KEEP_SECONDS = 24 * 3600
+
+
+def _message_text(result):
+    text = render(result)
+    # Telegram counts characters after entity parsing. A conservative fallback
+    # keeps valid HTML and the incident ID even for large batches/long details.
+    plain = html.unescape(re.sub(r"<[^>]*>", "", text))
+    if len(plain.encode("utf-16-le")) // 2 <= 3800:
+        return text
+    incident = str(result["incident"])
+    return esc(plain[:1500]) + "\n…\n" + f"<code>{esc(incident)}</code>"
+
+
 def main():
     result = json.load(sys.stdin)
-    if not result.get("analysed") or not alert_settings.load()["enabled"]:
+    if not alert_settings.load()["enabled"]:
         return 0
+    if result.get("analysed"):
+        os.makedirs(PENDING_DIR, mode=0o750, exist_ok=True)
+        name = str(result.get("incident", ""))
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?", name):
+            print("notify: некорректный ID инцидента", file=sys.stderr)
+            return 1
+        safe_files.atomic_json(os.path.join(PENDING_DIR, name + ".json"), result)
 
     token = os.environ.get("TELEGRAM_TOKEN", "")
     owner = os.environ.get("OWNER_ID", "")
     if not token or not owner:
         print("notify: TELEGRAM_TOKEN или OWNER_ID не заданы", file=sys.stderr)
         return 1
-
-    response = api_call(token, "sendMessage", {
-        "chat_id": owner,
-        "text": render(result),
-        "parse_mode": "HTML",
-        "reply_markup": keyboard(result),
-        "disable_web_page_preview": "true",
-    })
-
-    if not response.get("ok"):
-        # Описание ошибки от Telegram печатаем, но токен в него не попадает.
-        print(f"notify: не доставлено — {response.get('description')}", file=sys.stderr)
-        return 1
-
-    message_id = response["result"]["message_id"]
-    # Номер сообщения нужен дожиму: напоминание должно уходить веткой к
-    # исходному, а не отдельной строкой в ленте. Раньше он просто печатался
-    # в stdout и терялся.
-    remember(result.get("incident_dir"), message_id)
-    print(json.dumps({"delivered": True, "incident": result["incident"],
-                      "message_id": message_id}, ensure_ascii=False))
-    return 0
+    try:
+        names = sorted(os.listdir(PENDING_DIR))
+    except FileNotFoundError:
+        return 0
+    status = 0
+    for name in names[:5]:
+        path = os.path.join(PENDING_DIR, name)
+        if not name.endswith(".json"):
+            continue
+        try:
+            if time.time() - os.stat(path, follow_symlinks=False).st_mtime > PENDING_KEEP_SECONDS:
+                os.unlink(path)
+                continue
+            pending = safe_files.read_json(path, limit=2_000_000)
+            response = api_call(token, "sendMessage", {
+                "chat_id": owner,
+                "text": _message_text(pending),
+                "parse_mode": "HTML",
+                "reply_markup": keyboard(pending),
+                "disable_web_page_preview": "true",
+            })
+            if not response.get("ok"):
+                print(f"notify: не доставлено — {scrub(str(response.get('description')))}",
+                      file=sys.stderr)
+                status = 1
+                continue
+            message_id = response["result"]["message_id"]
+            remember(pending.get("incident_dir"), message_id)
+            os.unlink(path)
+            print(json.dumps({"delivered": True, "incident": pending["incident"],
+                              "message_id": message_id}, ensure_ascii=False))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"notify: сбой очереди — {scrub(str(exc))}", file=sys.stderr)
+            status = 1
+    return status
 
 
 def remember(incident_dir, message_id):

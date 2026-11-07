@@ -24,12 +24,12 @@ os.environ.setdefault("OWNER_ID", "1148520376")
 import bot  # noqa: E402
 from telegram.ext import ApplicationHandlerStop  # noqa: E402
 
-OWNER = "1148520376"
+OWNER = "123456789"
 
 
 def make_update(user_id):
     user = SimpleNamespace(id=user_id) if user_id is not None else None
-    return SimpleNamespace(effective_user=user)
+    return SimpleNamespace(effective_user=user, effective_chat=SimpleNamespace(type="private", id=OWNER))
 
 
 class OwnerGuardTest(unittest.TestCase):
@@ -41,7 +41,7 @@ class OwnerGuardTest(unittest.TestCase):
         self.assertIsNone(self.call(int(OWNER)))
 
     def test_посторонний_останавливается(self):
-        for intruder in (1, 999999999, 1148520377, -1001234567890):
+        for intruder in (1, 999999999, 123456790, -1001234567890):
             with self.subTest(intruder=intruder):
                 with self.assertRaises(ApplicationHandlerStop):
                     self.call(intruder)
@@ -55,7 +55,7 @@ class OwnerGuardTest(unittest.TestCase):
     def test_id_сравнивается_как_строка_а_не_подстрока(self):
         """11485203760 не должен пройти как «начинается на 1148520376»."""
         with self.assertRaises(ApplicationHandlerStop):
-            self.call(11485203760)
+            self.call(1234567890)
 
     def test_без_owner_id_бот_не_стартует(self):
         """Пустой OWNER_ID означал бы «пускать некого» — падать надо на старте,

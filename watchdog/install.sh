@@ -55,7 +55,7 @@ install -m 755 -o root -g root "$REPO/watchdog/remedy-helper.py" /usr/local/sbin
 # для того, что исполняется от root, не должен задавать файл в домашнем
 # каталоге. Владелец правит monitor.local.conf и переустанавливает.
 DOCKER_IGNORE_VALUE="$(sed -n 's/^\s*DOCKER_IGNORE="\([^"]*\)".*/\1/p' \
-    "$REPO/monitor.local.conf" 2>/dev/null | tail -1)"
+    "$REPO/monitor.local.conf" 2>/dev/null | tail -1 || true)"
 DOCKER_IGNORE_VALUE="${DOCKER_IGNORE_VALUE:-civ4col-pitboss*}"
 TMP_CONF="$(mktemp)"
 cat > "$TMP_CONF" <<EOF
@@ -90,13 +90,18 @@ install -m 440 -o root -g root "$TMP_SUDO" /etc/sudoers.d/watchdog
 rm -f "$TMP_SUDO"
 
 echo "▸ Каталог состояния"
+# Stop writers while permissions on existing incident trees are migrated.
+systemctl stop watchdog.timer watchdog-ask.path telegram-server-bot.service
+systemctl stop watchdog.service watchdog-ask.service
 # setgid: всё созданное внутри достаётся группе watchdog, иначе бот перестал бы
 # читать вердикты после первого же нового инцидента.
 install -d -m 2750 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog
-install -d -m 2770 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/incidents
+install -d -m 2750 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/incidents
 # Обмен «вопрос-ответ» между ботом и службой. Плоский: systemd следит за
 # шаблоном только на одном уровне (см. watchdog-ask.path).
-install -d -m 2770 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/ask
+install -d -m 3770 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/ask
+# Existing incidents were group writable. Refuse symlinks; migrate regular files.
+WATCHDOG_USER="$SERVICE_USER" "$REPO/venv/bin/python" "$REPO/watchdog/secure-state.py"
 
 echo "▸ Юниты systemd"
 install -m 644 -o root -g root "$REPO/watchdog/systemd/watchdog.service" /etc/systemd/system/watchdog.service
@@ -110,7 +115,7 @@ install -m 644 -o root -g root "$REPO/watchdog/systemd/watchdog-ask.service" \
 install -m 644 -o root -g root "$REPO/watchdog/systemd/watchdog-ask.path" \
         /etc/systemd/system/watchdog-ask.path
 systemctl daemon-reload
-systemctl try-restart telegram-server-bot.service || true
+systemctl start telegram-server-bot.service
 systemctl enable --now watchdog-ask.path >/dev/null
 
 echo "▸ Первый проход: запоминаем базу"

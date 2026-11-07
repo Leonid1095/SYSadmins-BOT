@@ -28,8 +28,8 @@ CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
 # владелец нажмёт кнопку. Рестарт ssh при сетевой поломке — это потеря доступа
 # к машине; остальное здесь такого же рода: чинить это должен человек глазами.
 UNIT_DENY = re.compile(
-    r"^(ssh|sshd|systemd-.*|dbus.*|networkd?|systemd-networkd|NetworkManager"
-    r"|wg-quick@.*|xray-bridge|crowdsec|fail2ban)\.(service|socket)$"
+    r"^(ssh(?:d)?(?:@.*)?|systemd-.*|dbus.*|network(?:ing|d)?|NetworkManager"
+    r"|wg-quick@.*|xray-bridge|crowdsec|fail2ban|ufw|firewalld)\.(service|socket|timer)$"
 )
 
 CMD_TIMEOUT = 120
@@ -124,7 +124,7 @@ def stopped_containers():
 # пройти часы, и юнит мог подняться сам.
 
 def _restart_unit(target):
-    if not target or not UNIT_RE.match(target):
+    if not target or not UNIT_RE.fullmatch(target):
         raise RemedyError(f"Недопустимое имя юнита: {target!r}")
     if UNIT_DENY.match(target):
         raise RemedyError(f"{target} в постоянном запрете: чинить только руками")
@@ -178,7 +178,7 @@ def _start_container(target):
 def _reset_failed(target):
     # Чистая бухгалтерия: снимаем отметку об аварии, после чего юнит снова
     # может подняться по своей же политике перезапуска. Ничего не запускаем.
-    if not target or not UNIT_RE.match(target):
+    if not target or not UNIT_RE.fullmatch(target):
         raise RemedyError(f"Недопустимое имя юнита: {target!r}")
     if UNIT_DENY.match(target):
         raise RemedyError(f"{target} в постоянном запрете: чинить только руками")

@@ -31,7 +31,7 @@ class IncidentError(Exception):
 
 
 def load(incident_id):
-    if not INCIDENT_RE.match(incident_id or ""):
+    if not INCIDENT_RE.fullmatch(incident_id or ""):
         raise IncidentError("Некорректный идентификатор инцидента.")
     path = os.path.join(INCIDENTS_DIR, incident_id, "verdict.json")
     try:
@@ -50,7 +50,7 @@ def directory(incident_id):
     поэтому форма проверяется так же строго, как для нажатий: до файловой
     системы не должно доходить ничего, кроме имени нужного вида.
     """
-    if not INCIDENT_RE.match(incident_id or ""):
+    if not INCIDENT_RE.fullmatch(incident_id or ""):
         raise IncidentError("Не понял, о каком происшествии речь.")
     path = os.path.join(INCIDENTS_DIR, incident_id)
     if not os.path.isdir(path):
@@ -94,13 +94,13 @@ def record_choice(incident_id, entry):
     Аудит исполнителя фиксирует запуски; здесь фиксируется выбор, включая
     «ничего не делать», — иначе непонятно, отреагировал ли владелец вообще.
     """
-    if not INCIDENT_RE.match(incident_id or ""):
+    if not INCIDENT_RE.fullmatch(incident_id or ""):
         return
     path = os.path.join(INCIDENTS_DIR, incident_id, "choices.jsonl")
     try:
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        os.chmod(path, 0o660)   # пишет бот, читает сторож — обоим по группе
+        # Файл заранее создан аналитиком с 0660; бот не владеет им и не chmod-ит.
     except OSError as exc:
         # Раньше здесь было молчаливое `pass`, и это скрывало настоящую поломку:
         # каталоги инцидентов создавались без права записи для группы, поэтому

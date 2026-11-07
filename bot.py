@@ -531,26 +531,53 @@ async def server_status_callback(update: Update, context: ContextTypes.DEFAULT_T
     await show(update, text, get_server_management_keyboard(server_name))
 
 
+def _get_agent_response(url, headers):
+    """Bound decoded body before JSON parsing, including HTTP error responses."""
+    import time
+    deadline = time.monotonic() + 15
+    response = requests.get(url, headers=headers, timeout=(5, 5),
+                            allow_redirects=False, stream=True)
+    try:
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=1):
+            if time.monotonic() > deadline:
+                raise requests.exceptions.Timeout("Агент превысил время ответа")
+            body.extend(chunk)
+            if len(body) > 65536:
+                raise ValueError("Ответ агента слишком большой")
+        response._content = bytes(body)
+        response._content_consumed = True
+        return response
+    finally:
+        response.close()
+
+
 async def fetch_server_status(server_name: str, server: dict, user_id: str) -> str:
     """Опрашивает агента и объясняет отказ, если он случился.
 
     Раньше на любую сетевую ошибку приходило одно «Не удалось подключиться» —
     по нему невозможно понять, агент не поставлен, порт закрыт или ключ разошёлся.
     """
-    url = f"http://{server['server_ip']}:5000/status"
+    try:
+        url = agent_auth.status_url(server['server_ip'])
+    except ValueError:
+        return "⛔️ Некорректный адрес агента: нужен публичный IPv4."
     # Секрет не отправляем — только подпись этого запроса (см. agent_auth).
     headers = agent_auth.build_headers(server['secret_key'], "GET", "/status")
     try:
-        response = await asyncio.to_thread(requests.get, url, headers=headers, timeout=10)
+        response = await asyncio.wait_for(
+            asyncio.to_thread(_get_agent_response, url, headers), timeout=20)
         response.raise_for_status()
-        return get_status_text(response.json(), server_name)
+        if response.status_code != 200:
+            return f"⛔️ Агент ответил HTTP {response.status_code}; перенаправления запрещены."
+        return get_status_text(agent_auth.validate_status(response.json()), server_name)
     except requests.exceptions.HTTPError as exc:
         code = exc.response.status_code if exc.response is not None else 0
         try:
             payload = exc.response.json() if exc.response is not None else None
         except ValueError:
             payload = None
-        if not isinstance(payload, dict) or not isinstance(payload.get("error"), str):
+        if not agent_auth.is_agent_error(code, payload):
             hint = ("Ошибка пришла от HTTP-посредника или от неизвестного сервиса. "
                     "Ответ агента не получен; состояние его ключа определить нельзя. "
                     "Проверьте маршрут, прокси и доступ к порту 5000.")
@@ -564,7 +591,7 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
             hint += f"\nПричина: {esc(payload['error'][:300])}"
         logger.warning("HTTP-опрос %s ответил %s", server['server_ip'], code)
         return (f"⛔️ <b>Опрос «{esc(server_name)}»: ошибка {code}</b>\n\n{hint}")
-    except requests.exceptions.RequestException as exc:
+    except (requests.exceptions.RequestException, asyncio.TimeoutError) as exc:
         logger.error("Нет связи с агентом %s для %s: %s",
                      server['server_ip'], user_id, exc)
         return (f"⛔️ <b>«{esc(server_name)}» не отвечает</b>\n\n"
@@ -573,6 +600,9 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
                 "• агент не установлен или не запущен;\n"
                 "• порт 5000 закрыт фаерволом для этого сервера;\n"
                 "• сервер недоступен по сети.")
+    except (ValueError, TypeError, KeyError):
+        return f"⛔️ «{esc(server_name)}»: агент прислал некорректные метрики."
+
 
 # --- ВОССТАНОВЛЕННАЯ ФУНКЦИЯ ---
 @server_registered
@@ -901,7 +931,10 @@ async def owner_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
     для админского бота с кнопками действий это недопустимо.
     """
     user = update.effective_user
-    if user is not None and str(user.id) == str(config.OWNER_ID):
+    chat = update.effective_chat
+    if (user is not None and str(user.id) == str(config.OWNER_ID)
+            and chat is not None and chat.type == "private"
+            and str(chat.id) == str(config.OWNER_ID)):
         return
     logger.warning("Отброшен update от постороннего: id=%s",
                    user.id if user else "неизвестен")
@@ -1068,7 +1101,7 @@ async def ask_watchdog(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await thinking.edit_text(
-        f"{esc(answer)}\n\n<i>Можно спросить ещё — ответьте на это сообщение.</i>\n"
+        f"{esc(answer[:3000])}\n\n<i>Можно спросить ещё — ответьте на это сообщение.</i>\n"
         f"<code>{esc(incident_id)}</code>",
         parse_mode='HTML', disable_web_page_preview=True)
 

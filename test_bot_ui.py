@@ -208,7 +208,7 @@ class RemoteStatusExplainsFailures(unittest.TestCase):
     def _fetch(self, exc):
         with patch.object(bot.requests, "get", side_effect=exc):
             return asyncio.run(bot.fetch_server_status(
-                "тестовый сервер", {"server_ip": "203.0.113.10", "secret_key": "k"}, "1"))
+                "тестовый сервер", {"server_ip": "8.8.8.8", "secret_key": "k"}, "1"))
 
     def test_503_says_key_not_configured(self):
         response = MagicMock()

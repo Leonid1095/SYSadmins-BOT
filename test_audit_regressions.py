@@ -135,7 +135,7 @@ class ContainerPolicyTests(unittest.TestCase):
 
 class BotRegressionTests(unittest.TestCase):
     def test_proxy_error_does_not_claim_agent_key_is_missing(self):
-        for payload in (ValueError("HTML proxy response"), {"status": 503}, []):
+        for payload in (ValueError("HTML proxy response"), {"status": 503}, {"error":"upstream busy"}, []):
             response = MagicMock(status_code=503)
             if isinstance(payload, Exception):
                 response.json.side_effect = payload
@@ -143,7 +143,7 @@ class BotRegressionTests(unittest.TestCase):
                 response.json.return_value = payload
             error = bot.requests.exceptions.HTTPError(response=response)
             with patch.object(bot.requests, "get", side_effect=error):
-                text = asyncio.run(bot.fetch_server_status("demo", {"server_ip": "192.0.2.1", "secret_key": "fake"}, "1"))
+                text = asyncio.run(bot.fetch_server_status("demo", {"server_ip": "8.8.8.8", "secret_key": "fake"}, "1"))
             self.assertIn("посредника", text)
             self.assertNotIn("не настроен ключ", text)
 

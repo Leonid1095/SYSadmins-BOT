@@ -31,7 +31,7 @@ class SandboxStaysReadOnly(unittest.TestCase):
             self.assertIn(tool, sandbox.DISALLOWED_TOOLS)
 
     def test_only_reading_allowed(self):
-        self.assertEqual(set(sandbox.ALLOWED_TOOLS), {"Read", "Grep", "Glob"})
+        self.assertEqual(sandbox.ALLOWED_TOOLS, [])
 
     def test_analyst_and_converse_share_the_sandbox(self):
         """Обе половины обязаны брать настройки отсюда, а не заводить свои."""
