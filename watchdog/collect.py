@@ -15,7 +15,6 @@ import concurrent.futures
 import json
 import os
 import re
-import shutil
 import socket
 import sqlite3
 import ssl
@@ -68,6 +67,8 @@ PLGAMESBOT_HOSTS = ("plgamesbot.ru",)
 #: (`PLGamesBot/bot_status.CHANNEL_SHUT_OUT`: бан, таймаут, закрытый для бота
 #: чат, канал заблокирован Twitch). Слова — из причин, которые пишет продукт.
 PLGAMESBOT_SHUT_OUT = ("бан", "таймаут", "закрыт для сообщений бота", "заблокирован twitch")
+VAULT_BACKUP_UNIT = "ai-context-vault-backup.service"
+VAULT_BACKUP_WRITERS = ("ai-context-vault-source-import-1", "ai-context-vault-web-1")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_CONF = os.path.join(BASE_DIR, "monitor.local.conf")
@@ -128,15 +129,18 @@ class Collector:
     # --- Железо и ёмкости -------------------------------------------------
 
     def disk(self):
-        """Занятость файловых систем в процентах, целыми числами."""
+        """Та же занятость и доступное место, что у df для обычных процессов."""
         out = {}
         for label, path in (("root", "/"), ("hdd", "/mnt/hdd")):
             if not os.path.ismount(path) and label != "root":
                 continue
-            usage = shutil.disk_usage(path)
+            usage = os.statvfs(path)
+            used = usage.f_blocks - usage.f_bfree
+            available = max(0, usage.f_bavail)
+            usable = used + available
             out[label] = {
-                "pct": round(usage.used / usage.total * 100),
-                "free_gb": round(usage.free / 1024**3, 1),
+                "pct": (used * 100 + usable - 1) // usable if usable else 0,
+                "free_gb": round(available * usage.f_frsize / 1024**3, 1),
             }
         return out
 
@@ -219,19 +223,25 @@ class Collector:
     def docker(self):
         """Контейнеры не в порядке, разложенные по типу беды."""
         out = _run(["docker", "ps", "-a", "--format",
-                    '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.service"}}'])
+                    '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.service"}}'
+                    '\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.oneoff"}}'])
         if out is None:
             return None
         stopped, unhealthy, restarting, completed_jobs = [], [], [], []
         jobs = []
+        vault_present = False
         total = 0
         for line in out.splitlines():
             parts = line.split("\t")
-            if len(parts) not in (3, 4):
+            if len(parts) not in (3, 4, 6):
                 continue
-            total += 1
             name, state, status = parts[:3]
-            service = parts[3] if len(parts) == 4 else ""
+            service = parts[3] if len(parts) >= 4 else ""
+            if (len(parts) == 6 and parts[4] == "ai-context-vault" and service == "web"
+                    and parts[5].lower() == "true"):
+                continue  # docker compose run для tar. Отказ отслеживает unit бэкапа.
+            total += 1
+            vault_present |= name in VAULT_BACKUP_WRITERS
             if state == "running" and "unhealthy" in status.lower():
                 unhealthy.append(name)
             elif state == "restarting":
@@ -254,7 +264,7 @@ class Collector:
                     if name in jobs and code == "0" and oom == "false":
                         stopped.remove(name)
                         completed_jobs.append(name)
-        return {
+        result = {
             # Общее число нужно, чтобы бот мог сказать «работают 47 из 54».
             # Само по себе оно события не рождает: delta.py сравнивает только
             # списки имён, а не счётчик, иначе один поднятый контейнер выглядел
@@ -265,6 +275,11 @@ class Collector:
             "restarting": sorted(restarting),
             "completed_jobs": sorted(completed_jobs),
         }
+        if vault_present:
+            active = _run(["systemctl", "show", "--property=ActiveState", "--value", VAULT_BACKUP_UNIT])
+            if active and active.strip() == "activating":
+                result["planned"] = list(VAULT_BACKUP_WRITERS)
+        return result
 
     # --- Диски и сеть -----------------------------------------------------
 

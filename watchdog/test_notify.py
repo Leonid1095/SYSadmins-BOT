@@ -87,6 +87,12 @@ class LanguageTest(unittest.TestCase):
                           "severity": "crit", "detail": "занято 91%"})
         self.assertIn("стало плохо", line)
 
+    def test_disk_recovery_to_warning_keeps_the_yellow_status(self):
+        line = self.line({"kind": "disk", "key": "root", "from": "crit", "to": "warn",
+                          "severity": "resolved", "detail": "занято 88%"})
+        self.assertTrue(line.startswith("🟡"))
+        self.assertIn("предупреждение ещё действует", line)
+
     def test_у_сайтов_и_сертификатов_видно_домен_а_не_ссылку(self):
         for kind, expect in (("http", "Сайт plgamesbot.ru"),
                              ("cert", "Сертификат plgamesbot.ru")):

@@ -97,6 +97,9 @@ def describe_event(event):
     # «снова запущен». Приписывать к нему «стало плохо» — говорить дважды.
     where = "" if event.get("list_field") else \
         DIRECTION.get(event.get("to") or event.get("severity"), "")
+    if event.get("severity") == "resolved" and event.get("to") == "warn" and where:
+        mark = SEVERITY_MARK["warn"]
+        where = "стало лучше, предупреждение ещё действует"
     detail = str(event.get("detail") or "")
 
     line = f"{mark} {subject}"

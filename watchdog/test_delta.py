@@ -96,6 +96,17 @@ class DeltaTest(unittest.TestCase):
         self.run_delta(snapshot())
         self.assertEqual(self.events_of(snapshot()), [])
 
+    def test_planned_vault_stop_alerts_if_writer_fails_to_restart(self):
+        vault = "ai-context-vault-web-1"
+        self.run_delta(snapshot())
+        planned = snapshot(stopped=[vault, "other"])
+        planned["facts"]["docker"]["planned"] = [vault]
+        self.assertEqual([event["key"] for event in self.events_of(planned)], ["other"])
+        self.assertEqual(
+            [event["key"] for event in self.events_of(snapshot(stopped=[vault, "other"]))],
+            [vault],
+        )
+
     # --- Полосы и гистерезис ------------------------------------------------
 
     def test_переход_в_warn_даёт_событие(self):

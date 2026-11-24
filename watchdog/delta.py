@@ -499,6 +499,12 @@ class DeltaBuilder:
                 continue
             was = set(before.get(field) or [])
             now = set(after.get(field) or [])
+            if section == "docker" and after.get("planned"):
+                # Keep the last state of planned stops so a failed restart is
+                # detected when the maintenance unit finishes.
+                planned = set(after["planned"])
+                now = (now - planned) | (was & planned)
+                after[field] = sorted(now)
             was, now = _drop_ignored(was, ignore), _drop_ignored(now, ignore)
             for item in sorted(now - was):
                 self._emit(section, item, "ok", severity,

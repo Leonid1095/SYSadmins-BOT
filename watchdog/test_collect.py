@@ -18,8 +18,30 @@ vkadmin (:8000) и main_app (:8001) в том числе. Окно отказа 
 import unittest
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import collect
+
+
+class SystemCapacity(unittest.TestCase):
+    def test_disk_counts_space_available_to_services(self):
+        fs = SimpleNamespace(f_blocks=100, f_bfree=19, f_bavail=14, f_frsize=1024**3)
+        with patch.object(collect.os, "statvfs", return_value=fs), \
+                patch.object(collect.os.path, "ismount", return_value=True):
+            self.assertEqual(collect.Collector().disk()["root"], {"pct": 86, "free_gb": 14.0})
+
+    def test_running_backup_identifies_only_vault_writers_and_its_helper(self):
+        rows = (
+            "ai-context-vault-web-1\texited\tExited (0)\tweb\tai-context-vault\tFalse\n"
+            "ai-context-vault-web-run-test\trunning\tUp (unhealthy)\tweb\tai-context-vault\tTrue\n"
+            "other-web-run-test\trunning\tUp (unhealthy)\tweb\tother\tTrue\n"
+        )
+        with patch.object(collect, "_run", side_effect=[rows, "activating\n"]):
+            result = collect.Collector().docker()
+        self.assertEqual(result["planned"], list(collect.VAULT_BACKUP_WRITERS))
+        self.assertEqual(result["stopped"], ["ai-context-vault-web-1"])
+        self.assertEqual(result["unhealthy"], ["other-web-run-test"])
 
 
 class ФейковыйОтвет:
