@@ -175,6 +175,28 @@ def record(notice, state, reason, now):
         safe_files.atomic_json(path, {"state": state, "history": history[-32:]})
 
 
+def summary(now):
+    counts = {"observing": 0, "owner": 0, "recovered": 0}
+    try:
+        names = (STATE / "incidents").iterdir()
+        for path in names:
+            if not INCIDENT_ID.fullmatch(path.name) or path.is_symlink():
+                continue
+            journal = read(path / "duty.json")
+            state = journal.get("state")
+            if state in ("requires_owner", "notified") and read(path / "followup.json").get("state") != "closed":
+                counts["owner"] += 1
+            elif state in ("observing", "recovered"):
+                history = journal.get("history") or []
+                if state == "observing" and not (STATE / "pending-notifications" / f"{path.name}.json").is_file():
+                    continue
+                if history and _fresh(history[-1].get("at"), now, 86400):
+                    counts[state] += 1
+    except OSError:
+        return None
+    return counts
+
+
 def delivered(facts, bands, transitions=()):
     """Index live targets by the single card already shown to the owner."""
     recovered = {}

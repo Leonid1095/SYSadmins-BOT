@@ -71,6 +71,7 @@ class DutyDelivery(unittest.TestCase):
             row.update(band="ok", status="recovered")
             self.assertEqual(notify.deliver(state), 0)
         self.assertEqual(duty.read(incident / "duty.json")["state"], "recovered")
+        self.assertEqual(duty.summary(time.time()), {"observing": 0, "owner": 0, "recovered": 1})
         self.assertEqual(list(self.pending.iterdir()), [])
         api.assert_not_called()
 
@@ -144,6 +145,7 @@ class DutyDelivery(unittest.TestCase):
             followup.process(str(incident), {}, facts, time.time(), "fake", "1")
         self.assertEqual([call.args[1] for call in api.call_args_list], ["sendMessage", "editMessageText"])
         self.assertIn("Локальный ответ доступен", api.call_args.args[2]["text"])
+        self.assertEqual(duty.summary(time.time())["owner"], 1)
 
 
 class DutyFacts(unittest.TestCase):

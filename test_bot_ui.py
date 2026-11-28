@@ -170,6 +170,16 @@ class InfraRendersSafely(unittest.TestCase):
         self.assertNotIn("<script>", text)
         assert_valid_telegram_html(self, text)
 
+    def test_duty_summary_shows_observation_decisions_and_recovery(self):
+        snap = self._snapshot({
+            "duty": {"observing": 1, "owner": 2, "recovered": 3},
+            "pilot": {"bot-agent.service": {"band": "ok", "detail": "Метрики доступны."}},
+        })
+        text = infra.render_overview(snap)
+        self.assertIn("наблюдаю 1, ждут решения 2, закрыто за сутки 3", text)
+        self.assertIn("Автопочинка агента", text)
+        assert_valid_telegram_html(self, text)
+
     def test_hostile_endpoint_is_escaped(self):
         snap = self._snapshot({"endpoints": {
             f"https://{self.HOSTILE}": {"http": 500, "cert_days": 5}}})

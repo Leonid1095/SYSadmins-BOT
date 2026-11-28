@@ -307,6 +307,14 @@ def render_overview(snapshot):
     if restore:
         lines.append(f"{MARK[restore['band']]} <b>Пробное восстановление</b> — "
                      f"{esc(restore['detail'])}")
+    pilot = (facts.get("pilot") or {}).get("bot-agent.service")
+    if pilot:
+        lines.append(f"{MARK.get(pilot.get('band'), MARK['unknown'])} <b>Автопочинка агента</b> — "
+                     f"{esc(pilot['detail'])}")
+    duty = facts.get("duty")
+    if duty is not None:
+        lines.append(f"📋 <b>Дежурство</b> — наблюдаю {duty['observing']}, ждут решения {duty['owner']}, "
+                     f"закрыто за сутки {duty['recovered']}")
 
     security = snapshot.get("facts", {}).get("security") or {}
     if security:

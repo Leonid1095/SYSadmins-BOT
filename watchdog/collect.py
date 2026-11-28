@@ -873,6 +873,7 @@ def collect():
 
             c.detect("offsite_job", offsite_job)
         c.detect("pilot", lambda: duty.pilot_facts(time.time()) or None)
+        c.detect("duty", lambda: duty.summary(time.time()))
     c.detect("docker", c.docker)
     c.detect("smart", c.smart)
     c.detect("endpoints", c.endpoints)

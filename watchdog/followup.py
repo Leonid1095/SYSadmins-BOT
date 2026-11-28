@@ -307,6 +307,7 @@ def attach_diagnosis(result, events, original, now, token, owner):
     })
     if reply.get("ok"):
         _write_json(os.path.join(result["incident_dir"], "verdict.json"), amended)
+        duty.record(amended, "notified", amended["duty_decision"]["question"], now)
 
 
 def process(incident_dir, bands, facts, now, token, owner, reminded=None):
@@ -336,18 +337,21 @@ def process(incident_dir, bands, facts, now, token, owner, reminded=None):
 
     current = [alert_policy.band_at(event, bands, facts) for event in events]
     if original and duty.enabled():
+        decision = result.get("duty_decision")
+        if decision and not duty.read(os.path.join(incident_dir, "duty.json")):
+            duty.record(result, "notified", decision["question"], now)
         verified = {alert_policy.target_id(event) for event, band in zip(events, current) if band == "ok"}
         recorded = set(track.get("verified_recovered") or ())
         if verified - recorded:
             track["verified_recovered"] = sorted(recorded | verified)
             _write_json(path, track)
     if all(band == "ok" for band in current):
+        if result.get("duty_decision"):
+            duty.record(result, "recovered", "Рабочая функция подтверждена свежими данными.", now)
         if original and not edit_status(token, owner, original, result, bands, facts, recovered=True):
             return "не доставлено"
         track.update(state="closed", at=now)
         _write_json(path, track)
-        if result.get("duty_decision"):
-            duty.record(result, "recovered", "Рабочая функция подтверждена свежими данными.", now)
         return "closed"
 
     informational = all(option.get("action") == "nothing"
