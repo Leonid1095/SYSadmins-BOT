@@ -159,6 +159,8 @@ def decision(notice, diagnosis, review):
     first = notice["events"][0]
     question = QUESTIONS.get(first["kind"],
                              "Нужно решить, разбирать проблему сейчас или согласовать окно обслуживания.")
+    if first.get("slot") == "offsite.restore":
+        question = "Нужно решить, какую копию испытать дальше и когда проверить причину отказа восстановления."
     if review.get("confidence") == "high" and review.get("question"):
         question = review["question"]
     return {"question": question[:320], "diagnosis": diagnosis, "review": review}
@@ -173,8 +175,18 @@ def record(notice, state, reason, now):
         safe_files.atomic_json(path, {"state": state, "history": history[-32:]})
 
 
-def delivered(facts, bands):
+def delivered(facts, bands, transitions=()):
     """Index live targets by the single card already shown to the owner."""
+    recovered = {}
+    for event in transitions:
+        if not isinstance(event, dict) or event.get("to") != "ok" or not {"kind", "key"} <= event.keys():
+            continue
+        try:
+            stamp = datetime.fromisoformat(event["at"].replace("Z", "+00:00")).timestamp()
+        except (AttributeError, KeyError, ValueError, TypeError):
+            continue
+        key = alert_policy.target_id(event)
+        recovered[key] = max(recovered.get(key, 0), stamp)
     indexed = {}
     try:
         names = sorted((STATE / "incidents").iterdir(), reverse=True)
@@ -185,7 +197,8 @@ def delivered(facts, bands):
             continue
         receipt = read(path / "message.json")
         message_id = receipt.get("message_id")
-        if type(message_id) is not int or read(path / "followup.json").get("state") == "closed":
+        track = read(path / "followup.json")
+        if type(message_id) is not int or track.get("state") == "closed":
             continue
         result = read(path / "verdict.json", limit=2_000_000)
         for event in result.get("events") or []:
@@ -194,6 +207,11 @@ def delivered(facts, bands):
             severity = event.get("severity")
             if severity in RANK and alert_policy.band_at(event, bands, facts) in RANK:
                 key = alert_policy.target_id(event)
+                sent_at = receipt.get("sent_at")
+                if key in (track.get("verified_recovered") or ()):
+                    continue
+                if type(sent_at) in (int, float) and recovered.get(key, 0) > sent_at:
+                    continue
                 indexed.setdefault(key, {"incident": path.name, "message": message_id, "severity": severity})
     return indexed
 

@@ -100,6 +100,33 @@ class DutyDelivery(unittest.TestCase):
         self.assertEqual(duty.read(duplicate / "duty.json")["state"], "linked")
         self.assertEqual(list(self.pending.iterdir()), [])
 
+    def test_a_new_outage_after_confirmed_recovery_is_delivered(self):
+        site = "https://test.invalid/"
+        failure = event("external_sites", site, "crit")
+        original = self.put([failure], id="20261128T190600Z")
+        safe_files.atomic_json(original / "message.json", {"message_id": 9, "sent_at": time.time() - 300})
+        incident = self.put([failure])
+        restored = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
+        state = {"facts": {"external_sites": {site: {"band": "crit", "detail": "Сайт снова молчит."}}},
+                 "bands": {}, "recent_transitions": [dict(failure, to="ok", at=restored)]}
+        with patch.object(notify, "api_call", return_value={"ok": True, "result": {"message_id": 10}}) as api:
+            self.assertEqual(notify.deliver(state), 0)
+        self.assertEqual(api.call_count, 1)
+        self.assertIsNone(api.call_args.args[2]["reply_parameters"])
+        self.assertTrue((incident / "message.json").is_file())
+
+    def test_failed_telegram_edit_does_not_erase_recovery_evidence(self):
+        site = "https://test.invalid/"
+        failure = event("external_sites", site, "crit")
+        incident = self.put([failure])
+        safe_files.atomic_json(incident / "message.json", {"message_id": 9})
+        good = {"external_sites": {site: {"band": "ok", "detail": "Отвечает."}}}
+        with patch.object(notify, "api_call", return_value={"ok": False}):
+            outcome = followup.process(str(incident), {}, good, time.time(), "fake", "1")
+        self.assertEqual(outcome, "не доставлено")
+        self.assertEqual(duty.read(incident / "followup.json")["verified_recovered"], [failure["slot"]])
+        self.assertEqual(duty.delivered({"external_sites": {site: {"band": "crit"}}}, {}), {})
+
     def test_later_diagnosis_updates_the_original_message_once(self):
         site = "https://test.invalid/"
         events = [event("external_sites", site, "crit")]

@@ -182,6 +182,8 @@ def plain_notice(result):
         lines += ["", "<b>Что проверил Сторож</b>", esc(str(diagnosis["summary"])[:600])]
         if diagnosis.get("scope"):
             lines.append(esc(str(diagnosis["scope"])[:350]))
+        for cause in (diagnosis.get("causes") or [])[:2]:
+            lines.append(esc(str(cause)[:350]))
     report = result.get("triage") or decision.get("review")
     if report:
         lines += ["", "<b>Разбор Сторожа</b>"]
@@ -444,7 +446,9 @@ def deliver(state=None):
         notices.sort(key=priority)
     attempts = 0
     urgent_reviews = []
-    delivered = duty.delivered(state["facts"], state["bands"]) if managed and notices else {}
+    delivered = duty.delivered(
+        state["facts"], state["bands"], state.get("recent_transitions") or (),
+    ) if managed and notices else {}
     for path, pending in notices:
         if attempts >= 3:
             break
