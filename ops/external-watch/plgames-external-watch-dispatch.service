@@ -1,0 +1,30 @@
+[Unit]
+Description=Send confirmed PLGames external outages to the configured recipient
+Wants=network-online.target
+After=network-online.target plgames-external-watch.service
+ConditionPathExists=/var/lib/plgames-external-watch/state.json
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=plgames-external-watch-dispatch
+StateDirectoryMode=0700
+LoadCredential=outage-observation:/var/lib/plgames-external-watch/state.json
+UMask=0077
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/plgames-external-watch/external_dispatch.py
+TimeoutStartSec=25s
+MemoryMax=96M
+TasksMax=8
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

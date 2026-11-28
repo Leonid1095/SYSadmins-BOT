@@ -1,0 +1,29 @@
+[Unit]
+Description=PLGames external HTTPS availability check
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/plgames-external-watch/settings.json
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=plgames-external-watch
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/plgames-external-watch/external_watch.py
+TimeoutStartSec=50s
+MemoryMax=128M
+TasksMax=16
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

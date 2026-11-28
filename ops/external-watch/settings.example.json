@@ -1,0 +1,14 @@
+{
+  "observer": "Нидерланды",
+  "quorum": 3,
+  "targets": {
+    "PLGamesBot": "https://plgamesbot.ru/",
+    "PLGames Voice": "https://plgames-voice.ru/",
+    "OmniRoute": "https://omni.plg-other.ru/",
+    "OpenTeam": "https://lkds-room.ru/"
+  },
+  "controls": {
+    "Telegram": "https://core.telegram.org/bots/api",
+    "GitHub": "https://github.com/robots.txt"
+  }
+}

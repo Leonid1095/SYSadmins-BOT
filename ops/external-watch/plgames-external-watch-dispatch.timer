@@ -1,0 +1,10 @@
+[Unit]
+Description=Dispatch verified PLGames external incident updates
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=65s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target
