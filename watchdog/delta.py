@@ -628,8 +628,11 @@ def update(snapshot, previous, now, alerts_enabled):
     outbox = list(previous.get("outbox", []))
     stamp = datetime.fromtimestamp(now, timezone.utc)
     last_id = previous.get("last_alert_id", "")
+    buffer = {}
     if alerts_enabled:
         pushed, confirming, recent = alert_policy.select(events, bands, facts, previous, now)
+        pushed, buffer = alert_policy.group_notifications(
+            pushed, bands, facts, previous.get("alert_buffer", {}), now)
         if pushed:
             prefix = stamp.strftime("%Y%m%dT%H%M%SZ")
             old_prefix, _, suffix = last_id.partition("-")
@@ -637,7 +640,8 @@ def update(snapshot, previous, now, alerts_enabled):
             outbox.append({"created_at": stamp.isoformat(timespec="seconds"),
                            "id": last_id,
                            "events": sorted(pushed, key=lambda e: -SEVERITY_ORDER[e["severity"]]),
-                           "snapshot": snapshot})
+                           "snapshot": snapshot,
+                           "review_group": len(pushed) >= alert_policy.REVIEW_COUNT})
     else:
         confirming, recent = {}, {}
     transitions = list(previous.get("recent_transitions", []))
@@ -649,6 +653,7 @@ def update(snapshot, previous, now, alerts_enabled):
         "known_facts": known, "alert_confirmation": confirming,
         "restart_tracking": restart_tracking,
         "alert_recent": recent, "outbox": outbox, "last_alert_id": last_id,
+        "alert_buffer": buffer,
         "recent_transitions": transitions[-150:],
     }, events, baseline
 

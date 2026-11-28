@@ -175,6 +175,19 @@ def plain_notice(result):
         lines.append(f"• Пока нет свежих данных: {names}.")
     if len(events) > 5:
         lines.append(f"• Ещё {len(events) - 5} событий в этом инциденте.")
+    report = result.get("triage")
+    if report:
+        lines += ["", "<b>Разбор Сторожа</b>"]
+        if report.get("status") == "reviewed":
+            lines.append(esc(report["summary"]))
+            if report.get("confidence") == "limited":
+                lines.append("Пока не хватает данных, чтобы подтвердить причину.")
+            if report.get("question"):
+                lines.append(esc(report["question"]))
+            if report.get("persisted"):
+                lines.append("Сигналы сохранились после дополнительной проверки.")
+        else:
+            lines.append("Подтвердить причину не удалось. Нужна проверка по фактам ниже.")
     kinds = list(dict.fromkeys(event["kind"] for event in events))
     steps = [NEXT_STEP[kind] for kind in kinds if kind in NEXT_STEP]
     if steps:
@@ -335,7 +348,31 @@ def drain_with_health():
                                {"ok": status == 0, "checked_at": time.time()})
 
 
+def deduplicate_pending(notices):
+    """Keep only one durable notice for each active target before sending."""
+    from analyst import notice_verdict
+
+    assigned, result = set(), []
+    for path, notice in notices:
+        events = notice["events"]
+        unique = [event for event in events if alert_policy.target_id(event) not in assigned]
+        if len(unique) != len(events):
+            still_unknown = notice.get("awaiting_data") or []
+            if unique or still_unknown:
+                safe_files.atomic_json(path, dict(notice, events=unique + still_unknown))
+            else:
+                os.unlink(path)
+            if not unique:
+                continue
+            notice = dict(notice, events=unique, verdict=notice_verdict(unique))
+        assigned.update(alert_policy.target_id(event) for event in unique)
+        result.append((path, notice))
+    return result
+
+
 def deliver(state=None):
+    import triage
+
     token = os.environ.get("TELEGRAM_TOKEN", "")
     owner = os.environ.get("OWNER_ID", "")
     if not token or not owner:
@@ -346,13 +383,13 @@ def deliver(state=None):
     except FileNotFoundError:
         return 0
     status = 0
-    attempts = 0
+    notices = []
     for name in names:
-        if attempts >= 3:
-            break
         path = os.path.join(PENDING_DIR, name)
         try:
             pending = safe_files.read_json(path, limit=2_000_000)
+            if not isinstance(pending, dict) or not isinstance(pending.get("verdict"), dict):
+                raise ValueError("некорректное уведомление")
             if time.time() - os.stat(path, follow_symlinks=False).st_mtime > PENDING_KEEP_SECONDS:
                 os.unlink(path)
                 continue
@@ -367,12 +404,42 @@ def deliver(state=None):
                     continue
                 if not pending:
                     continue
-                # The original incident stays available even if some events
-                # have already recovered by the time Telegram comes back.
-                meta = pending.get("meta", {})
-                if meta.get("fact_only"):
-                    safe_files.atomic_json(os.path.join(pending["incident_dir"], "verdict.json"),
-                                           pending)
+            notices.append((path, pending))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"notify: сбой очереди — {scrub(str(exc))}", file=sys.stderr)
+            status = 1
+
+    def priority(item):
+        notice = item[1]
+        return notice["verdict"].get("severity") != "crit", -len(notice.get("events") or [])
+
+    notices.sort(key=priority)
+    if state is not None:
+        try:
+            notices = deduplicate_pending(notices)
+        except (OSError, ValueError) as exc:
+            print(f"notify: не удалось убрать повтор — {scrub(str(exc))}", file=sys.stderr)
+            return 1
+        notices.sort(key=priority)
+    attempts = 0
+    urgent_reviews = []
+    for path, pending in notices:
+        if attempts >= 3:
+            break
+        try:
+            critical = pending["verdict"]["severity"] == "crit"
+            meta = pending.get("meta", {})
+            if meta.get("review_group") and not critical:
+                report = triage.review(pending)
+                if triage.can_wait(pending, report):
+                    if time.time() - report["at"] < triage.RECHECK_SECONDS:
+                        continue
+                    report = dict(report, persisted=True)
+                verdict = dict(pending["verdict"], headline="Сторож просит проверить")
+                pending = dict(pending, triage=report, verdict=verdict)
+            if state is not None and meta.get("fact_only"):
+                safe_files.atomic_json(os.path.join(pending["incident_dir"], "verdict.json"),
+                                       pending)
             attempts += 1
             response = api_call(token, "sendMessage", {
                 "chat_id": owner,
@@ -393,9 +460,26 @@ def deliver(state=None):
             os.unlink(path)
             print(json.dumps({"delivered": True, "incident": pending["incident"],
                               "message_id": message_id}, ensure_ascii=False))
+            if critical and meta.get("review_group"):
+                urgent_reviews.append((pending, message_id))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"notify: сбой очереди — {scrub(str(exc))}", file=sys.stderr)
             status = 1
+    for pending, message_id in urgent_reviews:
+        report = triage.review(pending)
+        if report.get("status") != "reviewed":
+            continue
+        amended = dict(pending, triage=report)
+        response = api_call(token, "editMessageText", {
+            "chat_id": owner, "message_id": message_id, "text": _message_text(amended),
+            "parse_mode": "HTML", "reply_markup": keyboard(amended),
+            "disable_web_page_preview": "true",
+        })
+        if response.get("ok"):
+            try:
+                safe_files.atomic_json(os.path.join(pending["incident_dir"], "verdict.json"), amended)
+            except OSError as exc:
+                print(f"notify: разбор не записан — {scrub(str(exc))}", file=sys.stderr)
     return status
 
 
@@ -440,8 +524,11 @@ def current_notice(pending, state):
     if age > 60 * 60 and all(event["to"] == "warn" for event in valid):
         return None
     # Legacy pending messages contain conclusions tied to the old snapshot.
+    meta = {"fact_only": True}
+    if pending.get("meta", {}).get("review_group"):
+        meta["review_group"] = True
     return dict(pending, events=valid, awaiting_data=unknown, verdict=notice_verdict(valid),
-                meta={"fact_only": True})
+                meta=meta)
 
 
 def remember(incident_dir, message_id):

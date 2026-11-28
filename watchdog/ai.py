@@ -421,7 +421,7 @@ class AiUnavailable(Exception):
     """Ни один провайдер не ответил."""
 
 
-async def run(prompt, options):
+async def run(prompt, options, *, total_timeout=None):
     """Позвать модель по цепочке провайдеров. Возвращает (текст, meta).
 
     `meta["provider"]` и `meta["model"]` — кто именно ответил; `meta["failed"]`
@@ -442,7 +442,7 @@ async def run(prompt, options):
         skipped = []
 
     failed = []
-    deadline = time.monotonic() + AI_TOTAL_TIMEOUT
+    deadline = time.monotonic() + (AI_TOTAL_TIMEOUT if total_timeout is None else total_timeout)
 
     for position, spec in enumerate(specs):
         handler = PROVIDERS.get(spec.get("provider"))
@@ -483,8 +483,11 @@ async def run(prompt, options):
         except Exception as exc:  # провайдер не ответил — идём к следующему
             message = scrub(f"{type(exc).__name__}: {exc}")
             failed.append(f"{spec.get('provider')}/{spec.get('model')}: {message}")
-            _mark(health, spec.get("provider"), ok=False, error=message,
-                  cooldown_sec=_cooldown_sec(spec))
+            # A short automatic review timing out does not make the provider
+            # unavailable for a manual question with a larger time budget.
+            if total_timeout is None or not isinstance(exc, TimeoutError):
+                _mark(health, spec.get("provider"), ok=False, error=message,
+                      cooldown_sec=_cooldown_sec(spec))
             continue
         meta = dict(meta or {})
         meta["provider"] = spec.get("provider")

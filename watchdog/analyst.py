@@ -178,7 +178,7 @@ def prepare_notice(entry):
         "created_at": entry["created_at"],
         "events": events,
         "verdict": notice_verdict(events),
-        "meta": {"fact_only": True},
+        "meta": {"fact_only": True, "review_group": entry.get("review_group", False)},
     }
     safe_files.atomic_json(os.path.join(path, "events.json"), events)
     safe_files.atomic_json(os.path.join(path, "facts.json"), entry["snapshot"])

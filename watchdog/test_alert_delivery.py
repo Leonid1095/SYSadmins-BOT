@@ -48,7 +48,10 @@ class EventPolicy(unittest.TestCase):
         transient = self.update(snapshot(), first, 1_700_000_600)
         self.assertEqual(transient["alert_confirmation"], {})
         repeat = self.update(snapshot(cpu=90), first, 1_700_000_600)
-        self.assertEqual([e["kind"] for e in repeat["outbox"][0]["events"]], ["cpu"])
+        self.assertEqual(repeat["outbox"], [])
+        self.assertEqual(len(repeat["alert_buffer"]), 1)
+        due = self.update(snapshot(cpu=90), repeat, 1_700_001_200)
+        self.assertEqual([e["kind"] for e in due["outbox"][0]["events"]], ["cpu"])
 
     def test_detector_gap_preserves_last_good_poll_and_blind_status(self):
         state = self.update(snapshot())

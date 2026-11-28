@@ -7,6 +7,8 @@ REQUIRED = {"disk": "Диски", "systemd": "Службы", "docker": "Конт
 STATUS_ROWS = {"coverage", "offsite", "restart_loop", "external_sites"}
 CONFIRMATION_WINDOW = 20 * 60
 REPEAT_WINDOW = 45 * 60
+GROUP_WINDOW = 10 * 60
+REVIEW_COUNT = 3
 
 
 def http_ok(code):
@@ -171,3 +173,29 @@ def select(events, bands, facts, previous, now):
         deliver.append(event)
         recent[key] = {"at": now, "band": event["to"]}
     return deliver, confirming, recent
+
+
+def group_notifications(incoming, bands, facts, previous, now):
+    """Hold warnings briefly to combine signals from consecutive checks."""
+    buffer = dict(previous)
+    for event in incoming:
+        key = target_id(event)
+        since = buffer.get(key, {}).get("since", now)
+        buffer[key] = {"since": since, "event": event}
+
+    active, unknown = {}, {}
+    for key, entry in buffer.items():
+        if now - entry["since"] >= 3600:
+            continue
+        event = entry["event"]
+        band = band_at(event, bands, facts)
+        if band is None:
+            unknown[key] = entry
+        elif band in ("warn", "crit"):
+            active[key] = dict(entry, event=dict(event, to=band, severity=band))
+
+    due = any(entry["event"]["to"] == "crit" or now - entry["since"] >= GROUP_WINDOW
+              for entry in active.values())
+    if due or len(active) >= REVIEW_COUNT:
+        return [entry["event"] for entry in active.values()], unknown
+    return [], {**unknown, **active}
