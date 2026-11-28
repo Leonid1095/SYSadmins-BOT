@@ -22,12 +22,12 @@ def offsite_status(path, now):
         if not re.fullmatch(r"offsite-[0-9]{8}T[0-9]{6}Z", tag):
             raise ValueError("invalid snapshot tag")
         moment = datetime.strptime(tag, "offsite-%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-        verified = datetime.fromisoformat(receipt["verified_at"])
+        verified = datetime.fromisoformat(str(receipt["verified_at"]).replace("Z", "+00:00"))
         if verified.tzinfo is None or not moment <= verified <= now:
             raise ValueError("inconsistent receipt timestamps")
         if int(receipt["parts"]) <= 0 or int(receipt["release_id"]) <= 0:
             raise ValueError("empty release")
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return {"band": "crit", "detail": "Нет читаемой квитанции о подтверждённой внешней копии."}
     hours = (now - moment).total_seconds() / 3600
     band = "crit" if hours >= OFFSITE_CRIT_HOURS else "warn" if hours >= OFFSITE_WARN_HOURS else "ok"
