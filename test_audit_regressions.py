@@ -249,7 +249,8 @@ class ShellRegressionTests(unittest.TestCase):
             curl.write_text('#!/usr/bin/python3\nimport sys,json,os\na=sys.argv[1:]; c=[]\nfor i,x in enumerate(a):\n if x=="--config": c.append(open(a[i+1]).read())\nwith open(os.environ["CAPTURE"],"a") as f: f.write(json.dumps({"argv":a,"configs":c})+"\\n")\n')
             curl.chmod(0o755)
             env = dict(os.environ, PATH=tmp+':'+os.environ['PATH'], CAPTURE=str(root/'captured'),
-                       BOT_TOKEN='FAKE-TG-SECRET', OWNER_ID='1', NTFY_TOKEN='FAKE-NTFY-SECRET',
+                       BOT_TOKEN='FAKE-TG-SECRET', OWNER_ID='1', TELEGRAM_PROXY='http://user:FAKE-PROXY-SECRET@localhost:1234',
+                       NTFY_TOKEN='FAKE-NTFY-SECRET',
                        NTFY_URL='http://ntfy.invalid', NTFY_TOPIC='test', WEBHOOK_URL='http://webhook.invalid/?key=FAKE-WEBHOOK-SECRET',
                        ALERT_EMAIL='test@example.invalid', SMTP_HOST='smtp.invalid', SMTP_PORT='465',
                        SMTP_USER='test', SMTP_PASS='FAKE-SMTP-SECRET')
@@ -259,7 +260,8 @@ class ShellRegressionTests(unittest.TestCase):
             self.assertEqual(len(calls),4)
             argv = str([call['argv'] for call in calls])
             configs = str([call['configs'] for call in calls])
-            for secret in ('FAKE-TG-SECRET','FAKE-NTFY-SECRET','FAKE-SMTP-SECRET','FAKE-WEBHOOK-SECRET'):
+            for secret in ('FAKE-TG-SECRET', 'FAKE-PROXY-SECRET', 'FAKE-NTFY-SECRET',
+                           'FAKE-SMTP-SECRET', 'FAKE-WEBHOOK-SECRET'):
                 self.assertNotIn(secret,argv)
                 self.assertIn(secret,configs)
 

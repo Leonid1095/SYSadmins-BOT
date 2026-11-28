@@ -73,6 +73,7 @@ DOCKER_IGNORE="civ4col-pitboss*"
 ENDPOINTS=()
 
 # --- Каналы уведомлений (кроме Telegram). Пусто = выключено. ---
+TELEGRAM_PROXY="${TELEGRAM_PROXY:-}" # отдельный маршрут Telegram, если прямой выход закрыт
 NTFY_URL=""        # self-hosted ntfy, напр. http://127.0.0.1:2586
 NTFY_TOPIC=""      # тема, напр. server-alerts
 NTFY_TOKEN=""      # опц., если ntfy требует авторизацию
@@ -142,8 +143,13 @@ notify() {
 
     # 1) Telegram
     if [ -n "$BOT_TOKEN" ] && [ -n "$OWNER_ID" ]; then
-        if telegram_result=$(curl -fsS --max-time 15 -X POST \
-            --config <(printf 'url = %s\n' "$(curl_quote "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage")") \
+        if telegram_result=$(curl --disable -fsS --max-time 15 -X POST \
+            --config <(
+                printf 'url = %s\n' "$(curl_quote "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage")"
+                if [ -n "${TELEGRAM_PROXY:-}" ]; then
+                    printf 'proxy = %s\nnoproxy = ""\n' "$(curl_quote "$TELEGRAM_PROXY")"
+                fi
+            ) \
             --data-urlencode "chat_id=${OWNER_ID}" \
             --data-urlencode "text=${msg}" \
             --data-urlencode "parse_mode=HTML" 2>/dev/null) \
