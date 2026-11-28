@@ -7,7 +7,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent_auth import NonceCache, verify
+from agent_auth import NONCE_HEADER, RESPONSE_SIGNATURE_HEADER, NonceCache, sign_response, verify
 
 # Gunicorn получит эту переменную из systemd сервиса
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -111,4 +111,8 @@ def get_status():
     gpu = get_gpu_info()
     if gpu is not None:
         data["gpu"] = gpu
-    return jsonify(data)
+    response = jsonify(data)
+    response.headers[RESPONSE_SIGNATURE_HEADER] = sign_response(
+        SECRET_KEY, request.headers[NONCE_HEADER], response.get_data(),
+    )
+    return response

@@ -17,9 +17,11 @@ TLS на разбросанных серверах поднять не всег�
 """
 
 import hashlib
+import json
 import hmac
 import os
 import time
+import stat
 import threading
 import ipaddress
 import math
@@ -27,11 +29,14 @@ import math
 SIGNATURE_HEADER = "X-Signature"
 TIMESTAMP_HEADER = "X-Timestamp"
 NONCE_HEADER = "X-Nonce"
+RESPONSE_SIGNATURE_HEADER = "X-Agent-Response-Signature"
 
 # Окно, в котором подпись считается свежей. Две минуты — запас на расхождение
 # часов между машинами; больше давать незачем, это окно для повтора.
 MAX_SKEW_SECONDS = 120
 NONCE_BYTES = 16
+AGENT_TUNNELS_FILE = "/etc/watchdog-agent-tunnels.json"
+AGENT_TUNNELS_MAX_SIZE = 16 * 1024
 
 
 def canonical(method, path, timestamp, nonce):
@@ -140,12 +145,24 @@ def verify(secret, method, path, headers, nonce_cache, now=None):
     return True, ""
 
 
+def sign_response(secret, nonce, body):
+    payload = b"PLGames-agent.response.v1\n" + nonce.encode("ascii") + b"\n" + body
+    return hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def verify_response(secret, nonce, body, signature):
+    if not isinstance(signature, str) or len(signature) != 64 or not signature.isascii():
+        raise ValueError("Агент не подтвердил подлинность ответа")
+    if not hmac.compare_digest(sign_response(secret, nonce, body), signature):
+        raise ValueError("Подпись ответа агента не совпала")
+
+
 def agent_proxy():
     return (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
             or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
 
 
-def status_url(ip):
+def public_ipv4(ip):
     """Only literal public IPv4 is accepted, even when reading a saved entry."""
     try:
         address = ipaddress.IPv4Address(ip)
@@ -153,7 +170,48 @@ def status_url(ip):
         raise ValueError("Некорректный адрес агента") from exc
     if not address.is_global or address.is_multicast or address.is_reserved:
         raise ValueError("Агент должен иметь публичный IPv4")
+    return str(address)
+
+
+def _tunnel_port(address):
+    """Read a root-owned mapping from inventory addresses to local SSH forwards."""
+    try:
+        fd = os.open(AGENT_TUNNELS_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError("Настройка SSH-туннелей агентов недоступна") from exc
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Требуется защищённый файл настройки SSH-туннелей")
+            raw = stream.read(AGENT_TUNNELS_MAX_SIZE + 1)
+        if len(raw) > AGENT_TUNNELS_MAX_SIZE:
+            raise ValueError("Слишком большой файл настройки SSH-туннелей")
+        tunnels = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Ошибка в настройке SSH-туннелей агентов") from exc
+    if not isinstance(tunnels, dict):
+        raise ValueError("Ожидается соответствие адресов агентов локальным портам")
+    if address not in tunnels:
+        return None
+    port = tunnels[address]
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError("Некорректный локальный порт SSH-туннеля агента")
+    return port
+
+
+def status_url(ip):
+    address = public_ipv4(ip)
+    port = _tunnel_port(address)
+    if port is not None:
+        return f"http://127.0.0.1:{port}/status"
     return f"http://{address}:5000/status"
+
+
+def via_tunnel(url):
+    return url.startswith("http://127.0.0.1:")
 
 
 def validate_status(data):

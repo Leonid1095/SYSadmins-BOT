@@ -467,8 +467,9 @@ class Collector:
             url = agent_auth.status_url(ip)
         except ValueError as exc:
             return dict(entry, reachable=False, error=str(exc))
-        proxy = agent_auth.agent_proxy()
-        routes = [("напрямую",
+        tunnel = agent_auth.via_tunnel(url)
+        proxy = None if tunnel else agent_auth.agent_proxy()
+        routes = [("через SSH-туннель" if tunnel else "напрямую",
                    urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoAgentRedirect()),
                    REMOTE_DIRECT_TIMEOUT)]
         if proxy:
@@ -486,6 +487,11 @@ class Collector:
                     raw = resp.read(65537)
                     if len(raw) > 65536:
                         raise ValueError("Ответ агента слишком большой")
+                    if tunnel:
+                        agent_auth.verify_response(
+                            key, headers[agent_auth.NONCE_HEADER], raw,
+                            resp.headers.get(agent_auth.RESPONSE_SIGNATURE_HEADER),
+                        )
                     data = agent_auth.validate_status(json.loads(raw.decode()))
             except urllib.error.HTTPError as exc:
                 # Ответить кодом ошибки может не только агент, но и посредник:

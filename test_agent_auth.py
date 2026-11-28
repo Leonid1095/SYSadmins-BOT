@@ -8,10 +8,15 @@
 Запуск: python3 test_agent_auth.py
 """
 
+import json
 import os
+from pathlib import Path
 import sys
+import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent_auth  # noqa: E402
@@ -21,6 +26,36 @@ SECRET = "правильный-ключ-агента"
 
 def headers_for(secret=SECRET, method="GET", path="/status"):
     return agent_auth.build_headers(secret, method, path)
+
+
+class TunnelRoutingTest(unittest.TestCase):
+    def test_tunnels_use_only_a_protected_root_mapping(self):
+        base = agent_auth.os.fstat
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tunnels.json"
+            path.write_text(json.dumps({"8.8.8.8": 15001}))
+            path.chmod(0o644)
+            with patch.object(agent_auth, "AGENT_TUNNELS_FILE", str(path)):
+                def root_owned(fd):
+                    return SimpleNamespace(st_mode=base(fd).st_mode, st_uid=0)
+                with patch.object(agent_auth.os, "fstat", side_effect=root_owned):
+                    self.assertEqual(agent_auth.status_url("8.8.8.8"), "http://127.0.0.1:15001/status")
+                    self.assertEqual(agent_auth.status_url("1.1.1.1"), "http://1.1.1.1:5000/status")
+                    with self.assertRaisesRegex(ValueError, "публичный"):
+                        agent_auth.status_url("127.0.0.1")
+                    path.chmod(0o666)
+                    with self.assertRaisesRegex(ValueError, "защищённый"):
+                        agent_auth.status_url("8.8.8.8")
+
+    def test_response_authentication_covers_the_body_and_request(self):
+        nonce = "1" * 32
+        body = b'{"cpu":20}'
+        signature = agent_auth.sign_response(SECRET, nonce, body)
+        agent_auth.verify_response(SECRET, nonce, body, signature)
+        for changed in ((nonce, b'{"cpu":99}', signature), ("2" * 32, body, signature),
+                        (nonce, body, None)):
+            with self.assertRaises(ValueError):
+                agent_auth.verify_response(SECRET, *changed)
 
 
 class AgentAuthTest(unittest.TestCase):

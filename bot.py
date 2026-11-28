@@ -243,7 +243,7 @@ DEFAULT_MONITOR_SETTINGS = dict(alert_settings.DEFAULTS)
 
 def is_valid_ip(ip: str) -> bool:
     try:
-        agent_auth.status_url(ip.strip())
+        agent_auth.public_ipv4(ip.strip())
     except ValueError:
         return False
     return True
@@ -546,7 +546,7 @@ def _get_agent_response(url, headers, proxy=None):
 
 
 def _probe_manual_agent(url, key):
-    proxy = agent_auth.agent_proxy()
+    proxy = None if agent_auth.via_tunnel(url) else agent_auth.agent_proxy()
     headers = agent_auth.build_headers(key, "GET", "/status")
     try:
         response = _get_agent_response(url, headers)
@@ -554,6 +554,11 @@ def _probe_manual_agent(url, key):
         if not proxy:
             raise
     else:
+        if agent_auth.via_tunnel(url) and response.status_code == 200:
+            agent_auth.verify_response(
+                key, headers[agent_auth.NONCE_HEADER], response.content,
+                response.headers.get(agent_auth.RESPONSE_SIGNATURE_HEADER),
+            )
         if not proxy or response.status_code < 500:
             return response
         try:
@@ -572,8 +577,8 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
     """
     try:
         url = agent_auth.status_url(server['server_ip'])
-    except ValueError:
-        return "⛔️ Некорректный адрес агента: нужен публичный IPv4."
+    except ValueError as exc:
+        return f"⛔️ {esc(exc)}."
     try:
         response = await asyncio.wait_for(
             asyncio.to_thread(_probe_manual_agent, url, server["secret_key"]), timeout=22)
@@ -604,6 +609,9 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
     except (requests.exceptions.RequestException, asyncio.TimeoutError) as exc:
         logger.error("Нет связи с агентом %s для %s: %s",
                      server['server_ip'], user_id, exc)
+        if agent_auth.via_tunnel(url):
+            return (f"⛔️ <b>«{esc(server_name)}»</b> — по SSH-туннелю метрики недоступны. "
+                    "Проверьте соединение и службу агента на сервере.")
         return (f"⛔️ <b>«{esc(server_name)}» не отвечает</b>\n\n"
                 f"Адрес: <code>{esc(server['server_ip'])}</code>, порт 5000.\n\n"
                 "Что обычно означает:\n"
