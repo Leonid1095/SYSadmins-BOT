@@ -1,0 +1,91 @@
+--- a/lockout-guard.sh
++++ b/lockout-guard.sh
+@@ -26,4 +26,6 @@
+
+ [[ -r /etc/telegram-server-bot.env ]] || exit 1
++NOTIFIER=/usr/local/libexec/plgames-ops/lockout-notify.py
++[[ -r "$NOTIFIER" ]] || exit 1
+ [[ ${1:-} != --check-config ]] || exit 0
+ mkdir -p "$(dirname "$LOG")"
+@@ -113,59 +115,10 @@
+ } >> "$LOG" 2>&1
+
+-# Подавление для части «снятие бана с себя»: тот же самобан приходит каждые
+-# несколько минут, и одинаковый текст о нём — не чаще раза в 6 часов.
+-# Отдельный файл состояния: подпись считается только по этой части, чтобы
+-# настоящая починка (FIXED) не задвигалась под подавление.
+-SELF_COOLDOWN=21600
+-SELF_STATE=/var/lib/plgames-ops/.lockout-guard.self
+-self_msg=""
+-for s in "${SELF[@]:-}"; do [ -n "$s" ] && self_msg="$self_msg"$'\n'"✅ $s"; done
+-if [ -n "$self_msg" ]; then
+-  self_sig=$(printf '%s' "$self_msg" | md5sum | cut -d' ' -f1)
+-  now=$(date +%s)
+-  if [ -f "$SELF_STATE" ]; then
+-    last_sig=$(cut -d' ' -f1 "$SELF_STATE" 2>/dev/null)
+-    last_ts=$(cut -d' ' -f2 "$SELF_STATE" 2>/dev/null)
+-    if [ "$self_sig" = "$last_sig" ] && [ $(( now - ${last_ts:-0} )) -lt "$SELF_COOLDOWN" ]; then
+-      echo "  (снятие бана с себя подавлено: тот же текст, что и в прошлый раз)" >> "$LOG"
+-      self_msg=""
+-    fi
+-  fi
+-  [ -n "$self_msg" ] && printf '%s %s\n' "$self_sig" "$now" > "$SELF_STATE"
+-fi
+-
+-if [ ${#FIXED[@]} -gt 0 ] || [ ${#PROBLEMS[@]} -gt 0 ] || [ -n "$self_msg" ]; then
+-  msg="🔓 Сторож доступа на сервере plg:"
+-  for f in "${FIXED[@]:-}";    do [ -n "$f" ] && msg="$msg"$'\n'"✅ $f"; done
+-  msg="$msg$self_msg"
+-  for p in "${PROBLEMS[@]:-}"; do [ -n "$p" ] && msg="$msg"$'\n'"⚠️ $p"; done
+-
+-  # Не долбить одним и тем же: одинаковый текст — не чаще раза в 6 часов.
+-  # Раньше правило действовало только для проблем, а починки слались всегда:
+-  # на повторяющемся самобане это давало больше сотни сообщений в сутки.
+-  STATE=/var/lib/plgames-ops/.lockout-guard.last
+-  sig=$(printf '%s' "$msg" | md5sum | cut -d' ' -f1)
+-  if [ -f "$STATE" ]; then
+-    last_sig=$(cut -d' ' -f1 "$STATE"); last_ts=$(cut -d' ' -f2 "$STATE")
+-    now=$(date +%s)
+-    if [ "$sig" = "$last_sig" ] && [ $(( now - ${last_ts:-0} )) -lt 21600 ]; then
+-      echo "  (уведомление подавлено: тот же текст, что и в прошлый раз)" >> "$LOG"
+-      exit 1
+-    fi
+-  fi
+-  printf '%s %s\n' "$sig" "$(date +%s)" > "$STATE"
+-
+-  # This file is root-owned and shared with the existing server monitor.
+-  . /etc/telegram-server-bot.env
+-  if [[ ${TELEGRAM_TOKEN:-} =~ ^[0-9]+:[a-zA-Z0-9_-]+$ && ${OWNER_ID:-} =~ ^-?[0-9]+$ ]]; then
+-    code=$(curl --disable -s -o /dev/null -w '%{http_code}' --max-time 15 --proxy "$TG_PROXY" \
+-      --config <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_TOKEN") \
+-      -X POST -d "chat_id=${OWNER_ID}" --data-urlencode "text=${msg}" 2>/dev/null)
+-    [ "$code" = "200" ] && echo "  уведомление доставлено" >> "$LOG" \
+-                        || echo "  УВЕДОМЛЕНИЕ НЕ ДОШЛО (HTTP $code)" >> "$LOG"
+-  else
+-    echo "  УВЕДОМЛЕНИЕ НЕ ОТПРАВЛЕНО: нет токена/OWNER_ID" >> "$LOG"
+-  fi
+-fi
++# This root-owned file is shared with the existing server monitor.
++. /etc/telegram-server-bot.env
++export -n TELEGRAM_TOKEN OWNER_ID
++printf '%s\0' "${TELEGRAM_TOKEN:-}" "${OWNER_ID:-}" "$TG_PROXY" \
++  "${FIXED[@]}" '' "${SELF[@]}" '' "${PROBLEMS[@]}" |
++  /usr/bin/python3 "$NOTIFIER" >> "$LOG" 2>&1
+
+ [ ${#PROBLEMS[@]} -eq 0 ]
+--- a/bot-alive-guard.sh
++++ b/bot-alive-guard.sh
+@@ -103,8 +103,9 @@
+     if [ "$unit_state" = active ]; then
+       # shellcheck disable=SC1090
+-      set -a; . "$CONF" 2>/dev/null; set +a
+-      if [ -n "${TELEGRAM_TOKEN:-}" ]; then
+-        resp=$(curl -s --max-time 20 -x "$PROXY" \
+-               "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getMe" 2>/dev/null)
++      . "$CONF" 2>/dev/null
++      export -n TELEGRAM_TOKEN
++      if [[ ${TELEGRAM_TOKEN:-} =~ ^[0-9]+:[a-zA-Z0-9_-]+$ ]]; then
++        resp=$(curl --disable -s --max-time 20 -x "$PROXY" \
++          --config <(printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$TELEGRAM_TOKEN") 2>/dev/null)
+         case "$resp" in
+           *'"ok":true'*)        path=ok ;;

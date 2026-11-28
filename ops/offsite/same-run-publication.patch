@@ -1,0 +1,180 @@
+--- a/offsite-backup.sh
++++ b/offsite-backup.sh
+@@ -27,30 +27,37 @@
+ log(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
+ die(){ log "FATAL $*"; echo "FATAL $*" >&2; exit 1; }
+
+-case "${1:-}" in
++mode=${1:-}
++[ "$#" -le 1 ] || die "ожидался один режим запуска"
++case "$mode" in
+   ''|--prepare-only|--send-pending|--scheduled) ;;
+   *) die "допустимы --prepare-only, --send-pending или --scheduled" ;;
+ esac
+ install -d -m 700 "$SPOOL" || die "каталог staging"
+ exec 8>"$SPOOL/.lock" || die "lock-файл staging"
+ flock -n 8 || die "уже выполняется оффсайт"
++
++send_snapshot() {
++  local snapshot=$1
++  python3 "$TRANSFER" "$snapshot" >>"$LOG" 2>&1 || die "не отправлена подготовленная копия"
++  rm -rf -- "$snapshot" || die "не освобождён подтверждённый staging"
++}
++
+ shopt -s nullglob
+ pending=("$SPOOL"/offsite-????????T??????Z)
+ shopt -u nullglob
+ if (( ${#pending[@]} )); then
+-  [ "${1:-}" != --prepare-only ] || die "старая копия ожидает отправки"
++  [ "$mode" != --prepare-only ] || die "старая копия ожидает отправки"
+   for snapshot in "${pending[@]}"; do
+-    python3 "$TRANSFER" "$snapshot" >>"$LOG" 2>&1 || die "не отправлена подготовленная копия"
+-    rm -rf -- "$snapshot" || die "не освобождён подтверждённый staging"
++    send_snapshot "$snapshot"
+   done
+-  [ "${1:-}" != --send-pending ] || exit 0
+-elif [ "${1:-}" = --send-pending ]; then
++  [ "$mode" != --send-pending ] || exit 0
++elif [ "$mode" = --send-pending ]; then
+   die "готовая копия отсутствует"
+ fi
+
+-if [ "${1:-}" = --scheduled ] && [ -r "$SPOOL/last-success.json" ]; then
+-  last_snapshot=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("snapshot", ""))' \
+-    "$SPOOL/last-success.json" 2>/dev/null || true)
++if [ "$mode" = --scheduled ]; then
++  last_snapshot=$(python3 "$TRANSFER" --last-verified "$SPOOL" 2>>"$LOG") || die "не прочитана квитанция"
+   if [[ "$last_snapshot" =~ ^offsite-$(date -u +%Y%m%d)T[0-9]{6}Z$ ]]; then
+     log "копия за текущие сутки подтверждена: $last_snapshot"
+     exit 0
+@@ -370,7 +377,6 @@
+ PARTS=""
+ rm -rf -- "$STAGE" || die "не освобождён промежуточный каталог"
+ log "ready $(basename "$snapshot") ($(du -sh "$snapshot" | cut -f1))"
+-if [ "$#" -eq 0 ]; then
+-  python3 "$TRANSFER" "$snapshot" >>"$LOG" 2>&1 || die "не отправлена подготовленная копия"
+-  rm -rf -- "$snapshot" || die "не освобождён подтверждённый staging"
++if [ "$mode" != --prepare-only ]; then
++  send_snapshot "$snapshot"
+ fi
+--- a/offsite-release.py
++++ b/offsite-release.py
+@@ -3,9 +3,11 @@
+
+ import hashlib
+ import json
++import os
+ import re
+ import subprocess
+ import sys
++import tempfile
+ import time
+ from datetime import datetime, timezone
+ from pathlib import Path
+@@ -140,10 +142,58 @@
+     raise ValueError(f"remote digest was not verified for {file.name}")
+
+
+-def publish(directory):
+-    tag = directory.name
++def snapshot_timestamp(tag):
+     if not TAG.fullmatch(tag):
+         raise ValueError("invalid backup snapshot id")
++    return datetime.strptime(tag, "offsite-%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
++
++
++def verified_receipt(directory):
++    try:
++        receipt = json.loads((directory / "last-success.json").read_text())
++        captured = snapshot_timestamp(receipt["snapshot"])
++        verified = datetime.fromisoformat(receipt["verified_at"])
++        if "snapshot_at" in receipt and datetime.fromisoformat(receipt["snapshot_at"]) != captured:
++            return None
++        if (verified < captured or type(receipt["parts"]) is not int or receipt["parts"] < 1
++                or type(receipt["release_id"]) is not int or receipt["release_id"] < 1
++                or not re.fullmatch(r"[a-f0-9]{64}", receipt["sha256sums"])):
++            return None
++    except (FileNotFoundError, KeyError, TypeError, ValueError):
++        return None
++    return receipt
++
++
++def write_receipt(directory, receipt):
++    previous = verified_receipt(directory)
++    if previous and previous["snapshot"] > receipt["snapshot"]:
++        return
++    with tempfile.NamedTemporaryFile("w", prefix=".last-success.", dir=directory, delete=False) as stream:
++        pending = Path(stream.name)
++        try:
++            json.dump(receipt, stream)
++            stream.write("\n")
++            stream.flush()
++            os.fsync(stream.fileno())
++            pending.replace(directory / "last-success.json")
++        finally:
++            pending.unlink(missing_ok=True)
++    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
++    try:
++        os.fsync(descriptor)
++    finally:
++        os.close(descriptor)
++
++
++def verify_inventory(repo, release_id, expected):
++    assets = remote_assets(repo, release_id)
++    if set(assets) != set(expected) or any(not matches(assets[name], spec) for name, spec in expected.items()):
++        raise ValueError("remote inventory does not match the snapshot")
++
++
++def publish(directory):
++    tag = directory.name
++    captured = snapshot_timestamp(tag)
+     expected = local_assets(directory)
+     repo, branch = repository()
+     release = release_for(repo, branch, tag)
+@@ -152,28 +202,31 @@
+         for name, spec in expected.items():
+             upload(repo, release_id, tag, directory / name, spec)
+             print(f"verified {name}", flush=True)
+-    assets = remote_assets(repo, release_id)
+-    if set(assets) != set(expected) or any(not matches(assets[name], spec) for name, spec in expected.items()):
+-        raise ValueError("remote inventory does not match the snapshot")
+-    if release["draft"]:
++        verify_inventory(repo, release_id, expected)
+         github("api", "-X", "PATCH", f"repos/{repo}/releases/{release_id}",
+                "-F", "draft=false", "-f", "make_latest=false")
+-    if api(f"repos/{repo}/releases/{release_id}")["draft"]:
++    published = api(f"repos/{repo}/releases/{release_id}")
++    if published["draft"] is not False or published["tag_name"] != tag:
+         raise ValueError("GitHub did not publish the verified snapshot")
+-    print(f"published {tag} with {len(expected) - 1} verified parts", flush=True)
+-    return {"snapshot": tag, "verified_at": datetime.now(timezone.utc).isoformat(),
++    verify_inventory(repo, release_id, expected)
++    return {"snapshot": tag, "snapshot_at": captured.isoformat(),
++            "verified_at": datetime.now(timezone.utc).isoformat(),
+             "release_id": release_id, "sha256sums": expected["SHA256SUMS"][1],
+             "parts": len(expected) - 1}
+
+
+ if __name__ == "__main__":
+     try:
+-        snapshot = Path(sys.argv[1])
+-        receipt = publish(snapshot)
+-        pending = snapshot.parent / ".last-success.tmp"
+-        with pending.open("w") as stream:
+-            json.dump(receipt, stream)
+-            stream.write("\n")
+-        pending.replace(snapshot.parent / "last-success.json")
++        if len(sys.argv) == 3 and sys.argv[1] == "--last-verified":
++            receipt = verified_receipt(Path(sys.argv[2]))
++            if receipt:
++                print(receipt["snapshot"])
++        elif len(sys.argv) == 2:
++            snapshot = Path(sys.argv[1])
++            receipt = publish(snapshot)
++            write_receipt(snapshot.parent, receipt)
++            print(f"published {receipt['snapshot']} with {receipt['parts']} verified parts", flush=True)
++        else:
++            raise ValueError("expected a snapshot path or --last-verified <spool>")
+     except (OSError, ValueError, KeyError, GitHubError) as error:
+         sys.exit(f"offsite transfer: {error}")
