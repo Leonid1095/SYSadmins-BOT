@@ -25,6 +25,7 @@ import time
 from datetime import datetime, timezone
 
 import alert_policy
+import operational
 import safe_files
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -351,10 +352,21 @@ class DeltaBuilder:
             if entry.get("planned_restart"):
                 self.bands[slot] = was          # выкладка PLGamesBot: не знаем
                 continue
-            now = "ok" if code is not None and 200 <= code < 400 else "crit"
+            now = "ok" if alert_policy.http_ok(code) else "crit"
             self.bands[slot] = now
             self._emit("http", url, was, now,
                        f"HTTP {code}" if code else "нет ответа", slot=slot)
+
+    def operational_status(self, facts):
+        for kind, label in (("offsite", "Внешняя резервная копия"), ("restart_loop", None),
+                            ("external_sites", None)):
+            for target, row in (facts.get(kind) or {}).items():
+                if row["band"] is None:
+                    continue
+                slot = f"{kind}.{target}"
+                was = self.previous_bands.get(slot, "ok")
+                self.bands[slot] = row["band"]
+                self._emit(kind, label or target, was, row["band"], row["detail"], slot=slot)
 
     def remote(self, facts):
         """Доступность удалённых серверов и их метрики.
@@ -567,15 +579,19 @@ def compare(snapshot, state):
         builder.swap(facts)
         builder.certificates(facts)
         builder.http(facts)
+        builder.operational_status(facts)
         builder.smart(facts)
         builder.remote(facts)
-        return [], builder.bands, True, builder.flap
+        # One configured external backup is actionable even on first install.
+        backup_events = [event for event in builder.events if event["kind"] == "offsite"]
+        return backup_events, builder.bands, True, builder.flap
 
     builder = DeltaBuilder(state.get("bands"), state.get("flap"))
     builder.numeric(facts)
     builder.swap(facts)
     builder.certificates(facts)
     builder.http(facts)
+    builder.operational_status(facts)
     builder.smart(facts)
     builder.remote(facts)
     builder.civ4(facts)
@@ -584,9 +600,15 @@ def compare(snapshot, state):
 
 
 def update(snapshot, previous, now, alerts_enabled):
-    events, bands, baseline, flap = compare(snapshot, previous)
+    original = previous
     previous = previous or {}
     facts = snapshot.setdefault("facts", {})
+    observations = (facts.get("systemd") or {}).get("restart_counts", {})
+    restart_rows, restart_tracking = operational.restart_status(
+        observations, previous.get("restart_tracking", {}), now)
+    if restart_rows:
+        facts["restart_loop"] = restart_rows
+    events, bands, baseline, flap = compare(snapshot, original)
     known = dict(previous.get("known_facts", previous.get("facts", {})))
     facts["coverage"] = alert_policy.coverage(facts, known)
     for name, row in facts["coverage"].items():
@@ -625,6 +647,7 @@ def update(snapshot, previous, now, alerts_enabled):
         "updated_at": stamp.isoformat(timespec="seconds"),
         "bands": remembered_bands, "flap": flap, "facts": facts,
         "known_facts": known, "alert_confirmation": confirming,
+        "restart_tracking": restart_tracking,
         "alert_recent": recent, "outbox": outbox, "last_alert_id": last_id,
         "recent_transitions": transitions[-150:],
     }, events, baseline

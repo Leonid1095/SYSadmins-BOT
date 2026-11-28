@@ -96,9 +96,9 @@ def value_at(slot, facts):
         return entry.get("http"), "http"
     if head == "smart":
         return (facts.get("smart") or {}).get(rest), "smart"
-    if head == "coverage":
-        row = (facts.get("coverage") or {}).get(rest) or {}
-        return row.get("detail"), "coverage"
+    if head in alert_policy.STATUS_ROWS:
+        row = (facts.get(head) or {}).get(rest) or {}
+        return row.get("detail"), head
     if head == "civ4":
         row = (facts.get("civ4") or {}).get(rest) or {}
         episodes = row.get("episodes") or []

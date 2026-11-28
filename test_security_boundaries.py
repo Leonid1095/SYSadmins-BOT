@@ -273,7 +273,8 @@ class DeliveryBoundary(unittest.TestCase):
                                   'options':[{'action':'nothing','label':'OK'}]}}
 
     def run_notify(self, result, response):
-        with patch.object(notify.sys, 'stdin', io.StringIO(json.dumps(result))), \
+        with patch.dict(os.environ, {'TELEGRAM_TOKEN': 'fake', 'OWNER_ID': '1'}), \
+             patch.object(notify.sys, 'stdin', io.StringIO(json.dumps(result))), \
              patch.object(notify.sys, 'stdout', io.StringIO()), \
              patch.object(notify.sys, 'stderr', io.StringIO()), \
              patch.object(notify.alert_settings, 'load', return_value={'enabled':True}), \
@@ -396,31 +397,26 @@ class RuntimeAndInstallBoundary(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse(marker.exists())
 
-    def test_monitor_retries_saved_message_after_all_channels_fail(self):
+    def test_monitor_accepts_only_a_confirmed_telegram_send(self):
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             curl = root / 'curl'
-            curl.write_text('#!/bin/sh\n[ ! -e "$FAIL_FLAG" ]\n')
+            curl.write_text('#!/bin/sh\ncat "$TELEGRAM_REPLY"\n')
             curl.chmod(0o755)
-            pending = root / 'notification.pending'
-            pending.write_text('test message')
-            flag = root / 'fail'
-            flag.touch()
+            reply = root / 'reply'
             text = (ROOT/'monitor.sh').read_text()
             start = text.index('# Значения для curl config')
-            code = text[start:text.index('# --- Разделение ролей со сторожем',start)]
-            code += "\ndeliver_pending"
-            env = dict(os.environ, PATH=tmp+':'+os.environ['PATH'], FAIL_FLAG=str(flag),
+            code = text[start:text.index('# Антиспам:',start)] + "\nnotify message"
+            env = dict(os.environ, PATH=tmp+':'+os.environ['PATH'], TELEGRAM_REPLY=str(reply),
                        STATE_DIR=tmp, BOT_TOKEN='fake', OWNER_ID='1', NTFY_URL='',
                        WEBHOOK_URL='', ALERT_EMAIL='')
+            reply.write_text('{"ok": false}')
             result = subprocess.run(['bash','-c',code], env=env, capture_output=True)
             self.assertEqual(result.returncode, 1)
-            self.assertTrue(pending.exists())
-            flag.unlink()
+            reply.write_text('{"ok": true, "result": {"message_id": 7}}')
             result = subprocess.run(['bash','-c',code], env=env, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(pending.exists())
 
 
 if __name__ == '__main__':

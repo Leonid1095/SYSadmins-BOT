@@ -39,7 +39,8 @@ KIND_NAME = {
     "remote": "Удалённый сервер",
     "plgamesbot": "Канал", "plgamesbot_public": "Витрина",
     "civ4": "Civilization",
-    "coverage": "Мониторинг",
+    "coverage": "Мониторинг", "offsite": "Резервная копия", "restart_loop": "Служба",
+    "external_sites": "Доступ снаружи",
 }
 
 # Для этих видов ключ совпадает с названием и повторять его незачем: строка
@@ -48,7 +49,7 @@ KIND_IS_THE_KEY = {"memory", "cpu", "temperature"}
 
 # А здесь наоборот: имя объекта владелец придумал сам, и оно говорит больше
 # любого нашего слова. «Удалённый сервер Второй сервер» — не название, а склейка.
-KEY_IS_ENOUGH = {"remote", "coverage"}
+KEY_IS_ENOUGH = {"remote", "coverage", "offsite"}
 
 # У сайтов и сертификатов ключ — полный URL. Схема и хвостовой слэш в строке
 # уведомления не несут ничего: домен и так узнаётся.
@@ -67,7 +68,7 @@ def subject_of(event):
         return key
     if kind_id in KIND_IS_THE_KEY or key == kind_id or not key:
         return kind
-    if kind_id in ("http", "cert"):
+    if kind_id in ("http", "cert", "external_sites"):
         return f"{kind} {short_target(key)}"
     if kind_id == "civ4" and re.fullmatch(r"game\d*", key):
         return f"{kind}, комната {key.removeprefix('game') or '1'}"
@@ -154,6 +155,9 @@ NEXT_STEP = {
     "smart": "Проверьте резервную копию и запланируйте диагностику диска.",
     "remote": "Посмотрите метрики и журнал агента на указанном сервере.",
     "coverage": "Проверьте связь с источником данных. Состояние наблюдаемых объектов пока неизвестно.",
+    "offsite": "Проверьте журнал plgames-offsite-backup.service и очередь внешней загрузки.",
+    "restart_loop": "Откройте журнал службы и найдите первую ошибку перед перезапусками.",
+    "external_sites": "Проверьте публичный DNS, сертификат и доступ к адресу из внешней сети.",
     "civ4": "Если игроки ещё в комнате, попросите затронутых игроков переподключиться.",
     "plgamesbot": "Проверьте, отвечает ли бот в чате канала.",
     "plgamesbot_public": "Проверьте, какие каналы сейчас видны в публичном списке.",
@@ -310,6 +314,27 @@ def drain():
     return deliver(state)
 
 
+def drain_with_health():
+    """Record the queue pass and a read-only check of the Telegram route."""
+    from delta import STATE_DIR
+
+    status = 1
+    try:
+        result = drain()
+        if result:
+            return result
+        if alert_settings.load()["enabled"]:
+            health = api_call(os.environ.get("TELEGRAM_TOKEN", ""), "getMe", {})
+            if health.get("ok") is not True:
+                print("notify: Telegram не подтвердил доступность канала", file=sys.stderr)
+                return status
+        status = 0
+        return status
+    finally:
+        safe_files.atomic_json(os.path.join(STATE_DIR, "delivery-pass.json"),
+                               {"ok": status == 0, "checked_at": time.time()})
+
+
 def deliver(state=None):
     token = os.environ.get("TELEGRAM_TOKEN", "")
     owner = os.environ.get("OWNER_ID", "")
@@ -399,7 +424,7 @@ def current_notice(pending, state):
                 detail = describe_list(field, recovered=False)
             if event.get("slot"):
                 value, metric = value_at(event["slot"], facts)
-                if metric == "coverage" and value:
+                if metric in alert_policy.STATUS_ROWS and value:
                     detail = value
                 elif metric == "http":
                     detail = f"Сайт ответил ошибкой HTTP {value}." if value else "Сайт не ответил."
@@ -430,4 +455,4 @@ def remember(incident_dir, message_id):
 
 
 if __name__ == "__main__":
-    sys.exit(drain() if sys.argv[1:] == ["--drain"] else main())
+    sys.exit(drain_with_health() if sys.argv[1:] == ["--drain"] else main())

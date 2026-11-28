@@ -22,8 +22,12 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
+
+import operational
 
 # Таймауты жёсткие сознательно: сторож ходит по таймеру каждые 5 минут, и
 # зависший smartctl не должен наложиться на следующий запуск.
@@ -235,7 +239,31 @@ class Collector:
         if out is None:
             return None
         failed = [line.split()[0] for line in out.splitlines() if line.strip()]
-        return {"failed": sorted(failed)}
+        return {"failed": sorted(failed), "restart_counts": self.restart_counts()}
+
+    def restart_counts(self):
+        units = os.environ.get("WATCHDOG_RESTART_UNITS",
+                               "omniroute.service nginx.service docker.service ssh.service").split()
+        if not units:
+            return {}
+        output = _run(["systemctl", "show", "--property=Id,LoadState,ActiveState,NRestarts",
+                       "--", *units])
+        if output is None:
+            return {}
+        readings = {}
+        for block in re.split(r"\n\s*\n", output.strip()):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            count = fields.get("NRestarts", "")
+            if fields.get("LoadState") == "loaded" and count.isdecimal():
+                readings[fields["Id"]] = {"count": int(count), "active": fields["ActiveState"]}
+        return readings
+
+    def offsite(self):
+        path = os.environ.get("WATCHDOG_OFFSITE_RECEIPT")
+        if path is None and not operational.OFFSITE_TIMER.is_file():
+            return None
+        return {"external": operational.offsite_status(
+            Path(path) if path else operational.OFFSITE_RECEIPT, datetime.now(timezone.utc))}
 
     def docker(self):
         """Контейнеры не в порядке, разложенные по типу беды."""
@@ -389,6 +417,57 @@ class Collector:
             if attempt + 1 < ENDPOINT_TRIES:
                 time.sleep(ENDPOINT_RETRY_PAUSE)
         return entry
+
+    def external_sites(self):
+        """Check selected public addresses through the external connection."""
+        targets = os.environ.get("WATCHDOG_EXTERNAL_ENDPOINTS", "").split()
+        if not targets:
+            return None
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if not proxy:
+            return {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            readings = dict(zip(targets, pool.map(
+                lambda url: self._probe_external(url, proxy), targets)))
+        # If all CONNECT requests failed, detection cannot distinguish a
+        # broken egress from outages of the observed public endpoints.
+        if not any(connect == 200 for connect, _ in readings.values()):
+            return {}
+        rows = {}
+        direct = self.facts.get("endpoints") or {}
+        for url, (_, code) in readings.items():
+            if code is not None and 200 <= code < 400:
+                rows[url] = {"band": "ok", "detail": f"Снаружи получен HTTP {code}."}
+                continue
+            local = direct.get(url)
+            if local and (local.get("planned_restart") or not 200 <= (local.get("http") or 0) < 400):
+                # The local check already covers an application outage.
+                rows[url] = {"band": None, "detail": "Локальная проверка тоже не прошла."}
+                continue
+            detail = (f"Снаружи получен HTTP {code}." if code
+                      else "Снаружи не получен ответ HTTPS.")
+            if local:
+                detail += f" С центрального сервера получен HTTP {local['http']}."
+            rows[url] = {"band": "crit", "detail": detail}
+        return rows
+
+    @staticmethod
+    def _probe_external(url, proxy):
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+                return None, None
+            response = subprocess.run(
+                ["curl", "--silent", "--location", "--noproxy", "", "--output", "/dev/null",
+                 "--proto", "=https", "--proto-redir", "=https", "--max-time", "12",
+                 "--write-out", "%{http_connect} %{http_code}", "--", url],
+                capture_output=True, text=True, timeout=15,
+                env={"https_proxy": proxy, "PATH": os.defpath},
+            )
+            connect, code = map(int, response.stdout.split())
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None, None
+        return connect or None, code or None
 
     def _configured_endpoints(self):
         """Достаёт ENDPOINTS=(...) из monitor.local.conf.
@@ -782,9 +861,11 @@ def collect():
     c.detect("cpu", c.cpu)
     c.detect("temperature", c.temperature)
     c.detect("systemd", c.systemd)
+    c.detect("offsite", c.offsite)
     c.detect("docker", c.docker)
     c.detect("smart", c.smart)
     c.detect("endpoints", c.endpoints)
+    c.detect("external_sites", c.external_sites)
     c.detect("security", c.security)
     c.detect("remote", c.remote)
     c.detect("plgamesbot", c.plgamesbot)

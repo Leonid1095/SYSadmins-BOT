@@ -25,6 +25,7 @@ import os
 
 import alert_settings
 from datetime import datetime, timezone
+from watchdog.alert_policy import http_ok
 
 
 def esc(value) -> str:
@@ -231,11 +232,14 @@ def overview_counts(snapshot):
     total = docker.get("total")
 
     systemd = facts.get("systemd") or {}
-    failed = systemd.get("failed", [])
+    failed = set(systemd.get("failed", []))
+    failed.update(unit for unit, row in (facts.get("restart_loop") or {}).items()
+                  if row.get("band") == "crit")
 
-    endpoints = facts.get("endpoints") or {}
+    endpoints = {url: row for url, row in (facts.get("endpoints") or {}).items()
+                 if not row.get("planned_restart")}
     sites_bad = [u for u, e in endpoints.items()
-                 if e.get("http") is None or int(e.get("http", 0)) >= 500]
+                 if not http_ok(e.get("http"))]
     certs = {u: e["cert_days"] for u, e in endpoints.items() if "cert_days" in e}
     certs_bad = [u for u, d in certs.items() if d <= CERT_DAYS[0]]
 
@@ -268,15 +272,24 @@ def render_overview(snapshot):
         lines.append(f"{MARK['unknown']} <b>Службы</b> — нет свежих данных")
     else:
         lines.append(f"{mark} <b>Службы</b> — "
-                     + (f"упало {failed}" if failed else "упавших нет"))
+                     + (f"проблемных {failed}" if failed else "проблем не обнаружено"))
 
     total, bad = counts["sites"]
     mark = MARK["ok"] if not bad else MARK["crit"]
     if total:
         lines.append(f"{mark} <b>Сайты</b> — отвечают {total - bad} из {total}"
-                     + (f", молчат {bad}" if bad else ""))
+                     + (f", проверку не прошли {bad}" if bad else ""))
     else:
         lines.append(f"{MARK['unknown']} <b>Сайты</b> — нет наблюдений")
+
+    facts = snapshot.get("facts") or {}
+    external = facts.get("external_sites")
+    if external is not None:
+        unsuccessful = sum(row.get("band") == "crit" for row in external.values())
+        confirmed = sum(row.get("band") == "ok" for row in external.values())
+        mark = MARK["crit"] if unsuccessful else MARK["ok"] if confirmed else MARK["unknown"]
+        lines.append(f"{mark} <b>Доступ снаружи</b> — подтверждён для {confirmed} адресов"
+                     + (f", проблемных {unsuccessful}" if unsuccessful else ""))
 
     total, bad = counts["certs"]
     mark = MARK["ok"] if not bad else MARK["warn"]
@@ -285,6 +298,11 @@ def render_overview(snapshot):
                      + (f", истекают скоро {bad}" if bad else ", все свежие"))
     else:
         lines.append(f"{MARK['unknown']} <b>Сертификаты</b> — нет свежих данных")
+
+    offsite = (snapshot.get("facts", {}).get("offsite") or {}).get("external")
+    if offsite:
+        lines.append(f"{MARK[offsite['band']]} <b>Резервная копия вне сервера</b> — "
+                     f"{esc(offsite['detail'])}")
 
     security = snapshot.get("facts", {}).get("security") or {}
     if security:
@@ -326,48 +344,59 @@ def render_containers(snapshot):
 
 
 def render_services(snapshot):
-    systemd = (snapshot.get("facts") or {}).get("systemd")
+    facts = snapshot.get("facts") or {}
+    systemd = facts.get("systemd")
     if systemd is None:
         return "Данных по службам нет — сторож не смог опросить systemd."
     failed = systemd.get("failed") or []
-    if not failed:
-        return (f"{MARK['ok']} Упавших служб нет.\n\n"
-                "<i>Сюда попадают только юниты в состоянии failed — то есть те, "
-                "что systemd пытался поднять и сдался.</i>")
-    listing = "\n".join(f"  • <code>{esc(n)}</code>" for n in failed)
-    return (f"{MARK['crit']} <b>Упавшие службы ({len(failed)})</b>\n\n{listing}\n\n"
-            "<i>systemd пытался поднять их и сдался. Причина — в журнале: "
-            "<code>journalctl -u имя-службы -n 50</code></i>")
+    looping = {unit: row["detail"] for unit, row in (facts.get("restart_loop") or {}).items()
+               if row["band"] == "crit"}
+    if not failed and not looping:
+        return f"{MARK['ok']} Служб с ошибками или сериями перезапусков нет."
+    rows = [f"  • <code>{esc(unit)}</code> — остановлена после ошибки"
+            + (f". {esc(looping[unit])}" if unit in looping else "") for unit in failed]
+    rows.extend(f"  • <code>{esc(unit)}</code> — {esc(detail)}"
+                for unit, detail in sorted(looping.items()) if unit not in failed)
+    return (f"{MARK['crit']} <b>Службы требуют проверки</b>\n\n" + "\n".join(rows)
+            + "\n\n<i>Журнал службы: <code>journalctl -u имя-службы -n 50</code></i>")
 
 
 def render_sites(snapshot):
-    endpoints = (snapshot.get("facts") or {}).get("endpoints")
-    if not endpoints:
+    facts = snapshot.get("facts") or {}
+    endpoints = facts.get("endpoints") or {}
+    external = facts.get("external_sites")
+    if not endpoints and external is None:
         return ("Список сайтов пуст.\n\n"
                 "<i>Он берётся из ENDPOINTS в monitor.local.conf.</i>")
 
-    ok, broken = [], []
+    ok, broken, planned = [], [], []
     for url, entry in sorted(endpoints.items()):
         code = entry.get("http")
         host = url.replace("https://", "").replace("http://", "")
-        if code is None:
+        if entry.get("planned_restart"):
+            planned.append(f"  {MARK['unknown']} <code>{esc(host)}</code> — плановый перезапуск")
+        elif code is None:
             broken.append(f"  {MARK['crit']} <code>{esc(host)}</code> — не ответил "
                           f"({esc(entry.get('error', 'нет связи'))})")
-        elif int(code) >= 500:
-            broken.append(f"  {MARK['crit']} <code>{esc(host)}</code> — ошибка сервера ({esc(code)})")
-        elif int(code) >= 400:
-            ok.append(f"  {MARK['warn']} <code>{esc(host)}</code> — {esc(code)}")
-        else:
+        elif http_ok(code):
             ok.append(f"  {MARK['ok']} <code>{esc(host)}</code> — {esc(code)}")
+        else:
+            broken.append(f"  {MARK['crit']} <code>{esc(host)}</code> — ответ HTTP {esc(code)}")
 
     parts = []
     if broken:
-        parts.append("<b>Не отвечают</b>\n" + "\n".join(broken))
+        parts.append("<b>Проверку не прошли</b>\n" + "\n".join(broken))
     if ok:
         parts.append(f"<b>Отвечают ({len(ok)})</b>\n" + "\n".join(ok))
-    parts.append("<i>Проверка идёт с самого сервера, мимо прокси — так же, "
-                 "как сайт видит обычный посетитель. Коды 4xx это не поломка "
-                 "сервера, а ответ «страницы нет».</i>")
+    if planned:
+        parts.append("<b>Плановые работы</b>\n" + "\n".join(planned))
+    if external is not None:
+        rows = [f"  {MARK.get(row['band'], MARK['unknown'])} <code>{esc(url)}</code> — {esc(row['detail'])}"
+                for url, row in sorted(external.items())]
+        parts.append("<b>Проверка через внешний маршрут</b>\n"
+                     + ("\n".join(rows) if rows else "Нет данных с внешнего маршрута."))
+    parts.append("<i>Проверка выполнена с центрального сервера без прокси. "
+                 "Для доступного адреса ждём HTTP от 200 до 399.</i>")
     return "\n\n".join(parts)
 
 

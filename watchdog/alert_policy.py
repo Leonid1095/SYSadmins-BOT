@@ -3,9 +3,14 @@
 from collections import Counter
 
 DOCKER_FIELDS = {"stopped": "warn", "unhealthy": "crit", "restarting": "crit"}
-REQUIRED = {"disk": "Диски", "systemd": "Службы", "docker": "Контейнеры"}
+REQUIRED = {"disk": "Диски", "systemd": "Службы", "docker": "Контейнеры", "endpoints": "Сайты"}
+STATUS_ROWS = {"coverage", "offsite", "restart_loop", "external_sites"}
 CONFIRMATION_WINDOW = 20 * 60
 REPEAT_WINDOW = 45 * 60
+
+
+def http_ok(code):
+    return type(code) is int and 200 <= code < 400
 
 
 def target_id(event):
@@ -46,7 +51,9 @@ def band_at(event, bands, facts):
         rooms = facts.get(head)
         if not isinstance(rooms, dict) or (rooms.get(rest) or {}).get("unknown"):
             return None
-    elif head in ("smart", "coverage"):
+    elif head in STATUS_ROWS:
+        return ((facts.get(head) or {}).get(rest) or {}).get("band")
+    elif head == "smart":
         if rest not in (facts.get(head) or {}):
             return None
     else:
@@ -69,6 +76,24 @@ def coverage(facts, known):
             "band": "ok" if section in facts else "crit",
             "label": label,
             "detail": f"Проверка «{label.lower()}» перестала получать данные.",
+        }
+    endpoints = facts.get("endpoints")
+    if isinstance(endpoints, dict):
+        expected = [entry for url, entry in endpoints.items()
+                    if url.startswith("https://") and not entry.get("planned_restart")
+                    and (http_ok(entry.get("http")) or entry.get("cert_days") is not None)]
+        certs_missing = sum(entry.get("cert_days") is None for entry in expected)
+        rows["certificates"] = {
+            "band": "warn" if certs_missing else "ok",
+            "label": "Проверка сертификатов",
+            "detail": f"Для {certs_missing} из {len(expected)} HTTPS-адресов не удалось узнать срок сертификата.",
+        }
+    if "external_sites" in facts:
+        seen = bool(facts.get("external_sites"))
+        rows["external_sites"] = {
+            "band": "ok" if seen else "warn",
+            "label": "Проверка сайтов снаружи",
+            "detail": "Не удалось получить результаты проверок через внешний маршрут.",
         }
     remote = facts.get("remote")
     if isinstance(remote, dict):
@@ -95,7 +120,7 @@ def coverage(facts, known):
 
 def needs_confirmation(event):
     kind = event["kind"]
-    if kind in ("cpu", "temperature", "memory", "docker", "coverage", "remote"):
+    if kind in ("cpu", "temperature", "memory", "docker", "coverage", "remote", "external_sites"):
         return True
     if kind == "systemd":
         return not str(event["key"]).endswith(("backup.service", "backup-check.service"))
