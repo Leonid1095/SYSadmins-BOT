@@ -178,7 +178,12 @@ async def _minimax(spec, prompt, options):
         scrub(prompt),
     ])
 
-    env = dict(os.environ)
+    env = {name: value for name, value in os.environ.items()
+           if name in ("HOME", "PATH", "LANG", "TERM", "TMPDIR", "XDG_CONFIG_HOME",
+                       "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                       "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                       "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+           or name.startswith("LC_")}
     if data_dir:
         env["MINIMAX_DATA_DIR"] = data_dir
 

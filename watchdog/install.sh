@@ -21,7 +21,7 @@ echo "▸ Проверка предпосылок"
 grep -q '^TELEGRAM_TOKEN=.' "$ENV_FILE" || { echo "❌ В $ENV_FILE пуст TELEGRAM_TOKEN" >&2; exit 1; }
 grep -q '^OWNER_ID=.'       "$ENV_FILE" || { echo "❌ В $ENV_FILE пуст OWNER_ID" >&2; exit 1; }
 [ -x "$REPO/venv/bin/python" ] || { echo "❌ Нет venv в $REPO — создайте и поставьте зависимости" >&2; exit 1; }
-"$REPO/venv/bin/python" -c 'import claude_agent_sdk' 2>/dev/null \
+runuser -u "$SERVICE_USER" -- "$REPO/venv/bin/python" -c 'import claude_agent_sdk' 2>/dev/null \
   || { echo "❌ В venv нет claude-agent-sdk: $REPO/venv/bin/pip install claude-agent-sdk" >&2; exit 1; }
 
 echo "▸ Пользователь бота и общая группа"
@@ -89,10 +89,32 @@ visudo -c -f "$TMP_SUDO" >/dev/null || { echo "❌ sudoers не проходит
 install -m 440 -o root -g root "$TMP_SUDO" /etc/sudoers.d/watchdog
 rm -f "$TMP_SUDO"
 
+echo "▸ Проверка юнитов и подготовка миграции"
+systemd-analyze verify --recursive-errors=no "$REPO"/watchdog/systemd/*
+MIGRATION_DIR=$(mktemp -d)
+install -m 600 -o root -g root "$REPO/watchdog/secure-state.py" "$MIGRATION_DIR/secure-state.py"
+active_units=()
+restore_services() {
+    local status=$?
+    unlink "$MIGRATION_DIR/secure-state.py"
+    rmdir "$MIGRATION_DIR"
+    if [ "$status" -ne 0 ] && [ "${#active_units[@]}" -gt 0 ]; then
+        systemctl daemon-reload
+        systemctl start "${active_units[@]}" || true
+    fi
+}
+trap restore_services EXIT
+
 echo "▸ Каталог состояния"
-# Stop writers while permissions on existing incident trees are migrated.
-systemctl stop watchdog.timer watchdog-ask.path telegram-server-bot.service
-systemctl stop watchdog.service watchdog-ask.service
+# Stop only loaded units; a fresh install has none of these yet.
+for unit in watchdog.timer watchdog-ask.path telegram-server-bot.service watchdog.service watchdog-ask.service; do
+    if systemctl is-active --quiet "$unit"; then
+        active_units+=("$unit")
+    fi
+    if [ "$(systemctl show --property=LoadState --value "$unit")" = loaded ]; then
+        systemctl stop "$unit"
+    fi
+done
 # setgid: всё созданное внутри достаётся группе watchdog, иначе бот перестал бы
 # читать вердикты после первого же нового инцидента.
 install -d -m 2750 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog
@@ -101,7 +123,7 @@ install -d -m 2750 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/incidents
 # шаблоном только на одном уровне (см. watchdog-ask.path).
 install -d -m 3770 -o "$SERVICE_USER" -g watchdog /var/lib/watchdog/ask
 # Existing incidents were group writable. Refuse symlinks; migrate regular files.
-WATCHDOG_USER="$SERVICE_USER" "$REPO/venv/bin/python" "$REPO/watchdog/secure-state.py"
+WATCHDOG_USER="$SERVICE_USER" /usr/bin/python3 -I "$MIGRATION_DIR/secure-state.py"
 
 echo "▸ Юниты systemd"
 install -m 644 -o root -g root "$REPO/watchdog/systemd/watchdog.service" /etc/systemd/system/watchdog.service

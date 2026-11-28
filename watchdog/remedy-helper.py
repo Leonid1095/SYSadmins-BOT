@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Исполнитель починок. Единственное, что сторож умеет запускать от root.
-
-Вызывается ботом через sudo и не доверяет вызывающему ни в чём: имя действия
-сверяется с каталогом, цель — с формой и с живым состоянием системы, команда
-собирается здесь заново. Всё, что пришло сверх идентификатора и цели, игнорируется.
-
-Каталог берётся из /usr/local/lib/watchdog, а не из домашнего каталога проекта:
-менять то, что исполняется от root, — это шаг установки, а не правка файла.
-
-Каждый вызов, включая отвергнутый, попадает в журнал. Аудит нужен именно для
-отказов: попытка провести мимо каталога что-то своё должна оставлять след.
-
-Использование:  watchdog-remedy <действие> [цель]
-"""
+"""Resolve an incident offer against trusted files and current service state."""
 
 import json
 import os
 import pwd
+import re
+import stat
 import sys
+from pathlib import Path
 from datetime import datetime, timezone
 
 LIB_DIR = "/usr/local/lib/watchdog"
 AUDIT_LOG = "/var/log/watchdog-remedy.log"
+STATE = Path("/var/lib/watchdog")
+RECEIPTS = Path("/var/lib/watchdog-remedy")
+ID = re.compile(r"[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?")
+MAX_AGE = 45 * 60
+OFFER_RULES = {
+    "restart_unit": ("systemd", "failed"),
+    "reset_failed": ("systemd", "failed"),
+    "start_container": ("docker", "stopped"),
+    "restart_container": ("docker", "unhealthy"),
+}
 
 sys.path.insert(0, LIB_DIR)
 try:
@@ -49,26 +49,88 @@ def audit(entry):
         print(f"аудит не записан: {exc}", file=sys.stderr)
 
 
-def main(argv):
-    if not 1 <= len(argv) <= 2:
-        print(json.dumps({"ok": False, "output": "Ожидается: <действие> [цель]"},
-                         ensure_ascii=False))
-        return 2
+def _trusted(path, uid, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+        raise catalog.RemedyError("Источник инцидента имеет недопустимые права.")
 
-    action = argv[0]
-    target = argv[1] if len(argv) == 2 else None
 
+def _read(path, uid):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                or info.st_mode & 0o022 or info.st_size > 2_000_000):
+            raise catalog.RemedyError("Файл инцидента недоступен для доверенной проверки.")
+        return json.load(stream)
+
+
+def load_offer(incident, index, now):
+    if not ID.fullmatch(incident) or not re.fullmatch(r"[0-3]", index):
+        raise catalog.RemedyError("Некорректный номер инцидента или действия.")
+    uid = STATE.lstat().st_uid
+    for directory in (STATE, STATE / "incidents", STATE / "incidents" / incident):
+        _trusted(directory, uid, directory=True)
+
+    result = _read(STATE / "incidents" / incident / "verdict.json", uid)
+    created = datetime.fromisoformat(result["created_at"])
+    if not 0 <= (now - created).total_seconds() <= MAX_AGE:
+        raise catalog.RemedyError("Инцидент устарел. Проверьте текущее состояние.")
+    options = result.get("verdict", {}).get("options") or []
+    if int(index) >= len(options):
+        raise catalog.RemedyError("Такого варианта в инциденте нет.")
+    action, target = options[int(index)].get("action"), options[int(index)].get("target")
+    if action not in OFFER_RULES or not isinstance(target, str):
+        raise catalog.RemedyError("Эта операция доступна только администратору сервера.")
+    kind, field = OFFER_RULES[action]
+    if not any(e.get("kind") == kind and e.get("list_field") == field and e.get("key") == target
+               and e.get("severity") in ("warn", "crit") for e in result.get("events", [])):
+        raise catalog.RemedyError("Действие не соответствует фактам инцидента.")
+    snapshot = _read(STATE / "state.json", uid)
+    collected = datetime.fromisoformat(snapshot["updated_at"])
+    if not 0 <= (now - collected).total_seconds() < 15 * 60:
+        raise catalog.RemedyError("Снимок устарел. Дождитесь нового прохода Сторожа.")
+    section = snapshot.get("facts", {}).get(kind, {})
+    if target not in section.get(field, []) or target in section.get("planned", []):
+        raise catalog.RemedyError("В последнем снимке цель вне этого состояния или на обслуживании.")
+    return action, target
+
+
+def claim_offer(incident, index):
+    RECEIPTS.mkdir(mode=0o700, exist_ok=True)
+    _trusted(RECEIPTS, os.geteuid(), directory=True)
+    for path in RECEIPTS.iterdir():
+        if path.stat(follow_symlinks=False).st_mtime < datetime.now(timezone.utc).timestamp() - 86400:
+            path.unlink()
     try:
+        with (RECEIPTS / f"{incident}-{index}").open("x"):
+            pass
+    except FileExistsError as exc:
+        raise catalog.RemedyError("Это подтверждение уже было использовано.") from exc
+
+
+def main(argv):
+    action, target, incident = None, None, None
+    try:
+        if len(argv) == 3 and argv[0] == "--incident":
+            incident, index = argv[1:]
+            action, target = load_offer(incident, index, datetime.now(timezone.utc))
+            claim_offer(incident, index)
+        elif os.geteuid() == 0 and not os.environ.get("SUDO_UID") and 1 <= len(argv) <= 2:
+            action, *rest = argv
+            target = rest[0] if rest else None
+        else:
+            raise catalog.RemedyError("Ожидается подтверждённый вариант наблюдаемого инцидента.")
         result = catalog.execute(action, target)
     except catalog.RemedyError as exc:
-        # Отказ — штатный исход, а не авария: так каталог и работает.
         result = {"ok": False, "action": action, "target": target,
                   "output": f"Отклонено: {exc}", "rejected": True}
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         result = {"ok": False, "action": action, "target": target,
-                  "output": f"Сбой исполнителя: {type(exc).__name__}: {exc}"}
+                  "output": "Сбой проверки или выполнения заявки. Проверьте журнал.", "rejected": True}
 
-    audit(dict(result))
+    audit(dict(result, incident=incident))
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok") else 1
 

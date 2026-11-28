@@ -4,26 +4,51 @@ Documentation=file:/home/plg/telegram-server-bot/docs/watchdog-roadmap.md
 
 [Service]
 Type=oneshot
-# Под plg, а не под пользователем бота: здесь нужны credentials подписки Claude.
-# Ровно поэтому вопрос и передаётся файлом — боту доступ сюда не выдаётся.
 User=plg
 Group=plg
 WorkingDirectory=/home/plg/telegram-server-bot
 ExecStart=/home/plg/telegram-server-bot/venv/bin/python watchdog/ask-runner.py
 
-EnvironmentFile=/etc/telegram-server-bot.env
+EnvironmentFile=-/etc/watchdog-ai.env
 Environment="HTTPS_PROXY=http://127.0.0.1:18443"
 Environment="HTTP_PROXY=http://127.0.0.1:18443"
 Environment="WATCHDOG_STATE_DIR=/var/lib/watchdog"
-Environment="BOT_DATA_DIR=/var/lib/telegram-bot"
+Environment="WATCHDOG_ASK_STATE_DIR=/var/lib/watchdog-ask/history"
+Environment="WATCHDOG_AI_HEALTH_FILE=/var/lib/watchdog-ask/ai-health.json"
+Environment="HOME=/var/lib/watchdog-ask"
+Environment="PYTHONDONTWRITEBYTECODE=1"
 
-# Модель думает десятки секунд; запас на несколько вопросов подряд.
-UMask=0002
+StateDirectory=watchdog-ask
+StateDirectoryMode=0700
+ExecStartPre=/usr/bin/mkdir -p /var/lib/watchdog-ask/history
+UMask=0027
 TimeoutStartSec=300
 
+NoNewPrivileges=true
+CapabilityBoundingSet=
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectProc=invisible
 ProtectKernelTunables=true
 ProtectControlGroups=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
 RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=true
+SystemCallFilter=~@privileged @debug
+
+# Credentials for the current subscription stay in the provider profile.
+# The rest of the owner's home is hidden from executables in this service.
+BindReadOnlyPaths=/home/plg/telegram-server-bot -/home/plg/.minimax-code
+BindReadOnlyPaths=-/home/plg/.claude/.credentials.json:/var/lib/watchdog-ask/.claude/.credentials.json
+BindPaths=-/home/plg/.minimax -/home/plg/.minimax-code/.mcode-active
+ReadWritePaths=/var/lib/watchdog/ask -/home/plg/.minimax -/home/plg/.minimax-code/.mcode-active
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/lxd-installer.socket
+InaccessiblePaths=-/var/snap/lxd/common/lxd/unix.socket -/run/systemd/private
+InaccessiblePaths=-/run/podman -/run/snapd.socket -/run/dbus/system_bus_socket

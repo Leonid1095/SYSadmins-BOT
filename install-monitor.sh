@@ -12,7 +12,9 @@
 # ============================================================
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT/main"
+REPO_RAW="https://raw.githubusercontent.com/Leonid1095/SYSadmins-BOT"
+REPO_API="https://api.github.com/repos/Leonid1095/SYSadmins-BOT/commits/main"
+REVISION="${INSTALL_REVISION:-}"
 INSTALL_DIR="/opt/server-monitor"
 TOKEN="${TELEGRAM_TOKEN:-}"; OWNER="${OWNER_ID:-}"
 NTFY_URL="${NTFY_URL:-}"; NTFY_TOPIC="${NTFY_TOPIC:-}"; NTFY_TOKEN="${NTFY_TOKEN:-}"
@@ -58,18 +60,45 @@ done
 command -v curl    >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq curl; }
 command -v python3 >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq python3; }
 
+# A root cron may execute files only from a root-controlled path.
+python3 - "$INSTALL_DIR" <<'PYTHON'
+from pathlib import Path
+import stat
+import sys
+
+path = Path(sys.argv[1])
+if ".." in path.parts:
+    raise SystemExit("Каталог установки должен быть указан без '..'.")
+for entry in reversed((path, *path.parents)):
+    try:
+        info = entry.lstat()
+    except FileNotFoundError:
+        continue
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise SystemExit(f"Root-крону нужен каталог с защищёнными правами: {entry}")
+PYTHON
+
+if [ -z "$REVISION" ]; then
+    REVISION=$(curl -fsSL --connect-timeout 15 --max-time 30 "$REPO_API" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])')
+fi
+[[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || { echo "Нужен полный SHA ревизии." >&2; exit 1; }
+
 echo "INFO: установка в $INSTALL_DIR ..."
 mkdir -p "$INSTALL_DIR"
-
-# monitor.sh из репозитория (с таймаутами, чтобы не зависнуть на сети/прокси)
+STAGE=$(mktemp -d "$INSTALL_DIR/.install.XXXXXX")
 for file in monitor.sh alert_settings.py; do
-    if ! curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
-            "$REPO_RAW/$file" -o "$INSTALL_DIR/$file"; then
-        echo "❌ Не удалось скачать $file (сеть/прокси). Повторите позже." >&2
-        exit 1
-    fi
+    curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 \
+        "$REPO_RAW/$REVISION/$file" -o "$STAGE/$file"
 done
-chmod 700 "$INSTALL_DIR/monitor.sh"
+bash -n "$STAGE/monitor.sh"
+python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' \
+    "$STAGE/alert_settings.py"
+chmod 700 "$STAGE/monitor.sh"
+chmod 644 "$STAGE/alert_settings.py"
+mv -- "$STAGE/alert_settings.py" "$INSTALL_DIR/alert_settings.py"
+mv -- "$STAGE/monitor.sh" "$INSTALL_DIR/monitor.sh"
+rmdir "$STAGE"
 
 # Секреты — в env-файл вне каталога установки (0600, root). В .py их не пишем:
 # так токен не попадёт ни в репозиторий, ни в бэкап каталога, ни в чей-то git add.

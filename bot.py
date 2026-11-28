@@ -23,8 +23,9 @@ import uuid
 import requests
 import re
 import asyncio
+import time
+import secrets
 import html
-import ipaddress
 import tempfile
 from functools import wraps
 from telegram import (
@@ -241,22 +242,12 @@ def save_monitor_subs(data):
 DEFAULT_MONITOR_SETTINGS = dict(alert_settings.DEFAULTS)
 
 def is_valid_ip(ip: str) -> bool:
-    """Проверяет, что это публичный IPv4-адрес.
-
-    Отклоняем частные/loopback/link-local/multicast/зарезервированные диапазоны,
-    чтобы бот и удалённый монитор нельзя было заставить обращаться во внутреннюю
-    сеть хоста (SSRF), например к 127.0.0.1 или 169.254.169.254 (метаданные облака).
-    """
     try:
-        addr = ipaddress.ip_address(ip.strip())
+        agent_auth.status_url(ip.strip())
     except ValueError:
         return False
-    if addr.version != 4:
-        return False
-    if (addr.is_private or addr.is_loopback or addr.is_link_local
-            or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
-        return False
     return True
+
 
 def validate_server_name(name: str, existing: dict) -> str | None:
     """Возвращает текст ошибки или None, если имя корректно.
@@ -531,12 +522,14 @@ async def server_status_callback(update: Update, context: ContextTypes.DEFAULT_T
     await show(update, text, get_server_management_keyboard(server_name))
 
 
-def _get_agent_response(url, headers):
+def _get_agent_response(url, headers, proxy=None):
     """Bound decoded body before JSON parsing, including HTTP error responses."""
     import time
-    deadline = time.monotonic() + 15
-    response = requests.get(url, headers=headers, timeout=(5, 5),
-                            allow_redirects=False, stream=True)
+    deadline = time.monotonic() + 8
+    # Explicit values disable requests' environment proxies for the direct leg.
+    proxies = {"http": proxy or "", "https": proxy or "", "all": ""}
+    response = requests.get(url, headers=headers, timeout=(4, 4),
+                            allow_redirects=False, stream=True, proxies=proxies)
     try:
         body = bytearray()
         for chunk in response.iter_content(chunk_size=1):
@@ -552,6 +545,25 @@ def _get_agent_response(url, headers):
         response.close()
 
 
+def _probe_manual_agent(url, key):
+    proxy = agent_auth.agent_proxy()
+    headers = agent_auth.build_headers(key, "GET", "/status")
+    try:
+        response = _get_agent_response(url, headers)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        if not proxy:
+            raise
+    else:
+        if not proxy or response.status_code < 500:
+            return response
+        try:
+            if agent_auth.is_agent_error(response.status_code, response.json()):
+                return response
+        except ValueError:
+            pass
+    return _get_agent_response(url, agent_auth.build_headers(key, "GET", "/status"), proxy)
+
+
 async def fetch_server_status(server_name: str, server: dict, user_id: str) -> str:
     """Опрашивает агента и объясняет отказ, если он случился.
 
@@ -562,11 +574,9 @@ async def fetch_server_status(server_name: str, server: dict, user_id: str) -> s
         url = agent_auth.status_url(server['server_ip'])
     except ValueError:
         return "⛔️ Некорректный адрес агента: нужен публичный IPv4."
-    # Секрет не отправляем — только подпись этого запроса (см. agent_auth).
-    headers = agent_auth.build_headers(server['secret_key'], "GET", "/status")
     try:
         response = await asyncio.wait_for(
-            asyncio.to_thread(_get_agent_response, url, headers), timeout=20)
+            asyncio.to_thread(_probe_manual_agent, url, server["secret_key"]), timeout=22)
         response.raise_for_status()
         if response.status_code != 200:
             return f"⛔️ Агент ответил HTTP {response.status_code}; перенаправления запрещены."
@@ -618,30 +628,20 @@ async def show_instructions_callback(update: Update, context: ContextTypes.DEFAU
                    get_back_keyboard("menu_myservers", "🔙 К списку серверов"))
         return
     secret_key = server['secret_key']
-    
-    AGENT_URL = f"https://raw.githubusercontent.com/{context.bot_data.get('repo_owner', 'Leonid1095')}/{context.bot_data.get('repo_name', 'SYSadmins-BOT')}/main/install.sh"
-    
-    # Ключ уходит переменной окружения, а не аргументом. Аргументы процесса
-    # лежат в /proc/<pid>/cmdline и читаются любым пользователем той машины:
-    # пока идёт установка, ключ агента видно в обычном `ps`. Окружение процесса
-    # (/proc/<pid>/environ) доступно только владельцу и root.
+
+    repo = f"https://github.com/{context.bot_data.get('repo_owner', 'Leonid1095')}/{context.bot_data.get('repo_name', 'SYSadmins-BOT')}"
     text = (
-        f"📋 <b>Установка агента для «{esc(server_name)}»</b>\n\n"
-        f"Агент — маленькая программа, которая отдаёт боту загрузку процессора, "
-        f"памяти и диска. Ставится одной командой.\n\n"
-        f"<b>1.</b> Зайдите на сервер <code>{esc(server['server_ip'])}</code> "
-        f"под <code>root</code>.\n"
-        f"<b>2.</b> Выполните:\n\n"
-        f"<pre>SECRET_KEY={esc(secret_key)} \\\n"
-        f"  bash &lt;(wget -qO- {esc(AGENT_URL)}) \\\n"
-        f"  --allow-from {esc(CENTRAL_IP)}</pre>\n"
-        f"<b>3.</b> Вернитесь сюда и нажмите «Показать состояние».\n\n"
-        f"🔒 <code>--allow-from</code> сразу открывает порт 5000 только этому "
-        f"серверу и закрывает всем остальным. Раньше установщик лишь советовал "
-        f"это сделать — и совет не выполнялся: сервер оказывался за фаерволом, "
-        f"который не пускал никого, и не наблюдался месяцами.\n"
-        f"🔑 Ключ выше — пароль от метрик этого сервера. Сообщение с ним остаётся "
-        f"в истории чата: удалите его, когда агент заработает."
+        f"📋 <b>Агент для «{esc(server_name)}»</b>\n\n"
+        f"Зайдите на <code>{esc(server['server_ip'])}</code> с правами администратора "
+        f'и откройте каталог проверенной версии <a href="{esc(repo)}">репозитория</a>.\n\n'
+        "Выполните команды. После первой строки вставьте ключ ниже и нажмите Enter.\n"
+        "<pre>read -rs SECRET_KEY\nexport SECRET_KEY\n"
+        "INSTALL_REVISION=$(git rev-parse HEAD) bash ./install.sh "
+        f"--allow-from {esc(CENTRAL_IP)}\nunset SECRET_KEY</pre>\n\n"
+        f"<b>Ключ агента</b>\n<code>{esc(secret_key)}</code>\n\n"
+        "При прямом опросе нужен активный UFW. Если центр ходит также через прокси, "
+        "добавьте его исходящий адрес через второй параметр <code>--allow-from</code>. "
+        "После установки нажмите «Показать состояние» и удалите это сообщение с ключом."
     )
     # Отправляем новым сообщением, чтобы не затирать карточку сервера
     await context.bot.send_message(chat_id=user_id, text=text, parse_mode='HTML',
@@ -861,11 +861,11 @@ async def ask_ip_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = str(update.effective_user.id)
     users = load_users()
     user_servers = users.setdefault(user_id, {"servers": {}})["servers"]
-    
+
     user_servers[server_name] = {"server_ip": server_ip, "secret_key": str(uuid.uuid4())}
     users[user_id]['active_server'] = server_name
     save_users(users)
-    
+
     await update.message.reply_text(
         f"✅ <b>Сервер «{esc(server_name)}» добавлен</b>\n\n"
         f"Адрес: <code>{esc(server_ip)}</code>. Он назначен активным.\n\n"
@@ -941,11 +941,11 @@ async def owner_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raise ApplicationHandlerStop
 
 
-def _remedy_keyboard(incident_id: str, index: int) -> InlineKeyboardMarkup:
+def _remedy_keyboard(nonce: str) -> InlineKeyboardMarkup:
     """Подтверждение перед реальным действием: кнопку легко задеть случайно."""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Да, выполнить", callback_data=f"wdok:{incident_id}:{index}"),
-        InlineKeyboardButton("↩️ Отмена", callback_data=f"wdno:{incident_id}:{index}"),
+        InlineKeyboardButton("✅ Да, выполнить", callback_data=f"wdok:{nonce}"),
+        InlineKeyboardButton("↩️ Отмена", callback_data=f"wdno:{nonce}"),
     ]])
 
 
@@ -970,7 +970,7 @@ async def watchdog_option(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chosen["action"] == "nothing":
         incidents.record_choice(incident_id, {"choice": "nothing", "by": query.from_user.id})
         await query.edit_message_text(
-            f"{query.message.text_html}\n\n☑️ <i>Принято к сведению, действий не предпринято.</i>",
+            f"{query.message.text_html}\n\n☑️ <i>Отмечено. Напоминаний об этом инциденте больше не будет.</i>",
             parse_mode='HTML')
         return
 
@@ -978,32 +978,52 @@ async def watchdog_option(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # логи, в которые пишет посторонний. Неэкранированный текст здесь либо ломал
     # разметку (Telegram отвечает 400, кнопка «молчит»), либо позволял вложить
     # в админский алерт чужую ссылку. В watchdog_execute это уже делалось.
+    nonce = secrets.token_urlsafe(12)
+    context.user_data["remedy_confirmation"] = {
+        "nonce": nonce, "incident": incident_id, "index": index,
+        "message": query.message.message_id, "until": time.monotonic() + 300,
+    }
     target = (f" → <code>{esc(chosen['target'])}</code>"
               if chosen.get("target") else "")
     await query.edit_message_text(
         f"{query.message.text_html}\n\n❓ <b>{esc(chosen['label'])}</b>{target}\n"
         f"<i>{esc(chosen['why'])}</i>\n\nВыполнить?",
-        parse_mode='HTML', reply_markup=_remedy_keyboard(incident_id, index))
+        parse_mode='HTML', reply_markup=_remedy_keyboard(nonce))
+
+
+def _consume_remedy_confirmation(query, context):
+    state = context.user_data.get("remedy_confirmation")
+    _, _, nonce = query.data.partition(":")
+    if (not state or len(nonce) != 16 or not nonce.isascii()
+            or not secrets.compare_digest(nonce, state["nonce"])
+            or query.message.message_id != state["message"]):
+        raise incidents.IncidentError("Подтверждение устарело. Откройте исходный алерт.")
+    del context.user_data["remedy_confirmation"]
+    if time.monotonic() > state["until"]:
+        raise incidents.IncidentError("Пять минут на подтверждение истекли.")
+    return state["incident"], state["index"]
 
 
 async def watchdog_execute(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Подтверждено. Зовём исполнителя — он проверит заявку заново."""
     query = update.callback_query
-    await query.answer("Выполняю…")
     try:
-        incident_id, index = _parse_callback(query.data)
-        result, chosen = incidents.option(incident_id, index)
+        incident_id, index = _consume_remedy_confirmation(query, context)
+        _, chosen = incidents.option(incident_id, index)
     except incidents.IncidentError as exc:
-        await query.edit_message_text(f"⚠️ {exc}", parse_mode=None)
+        await query.answer(str(exc), show_alert=True)
         return
+    await query.answer("Выполняю…")
+    context.application.create_task(
+        _finish_watchdog_remedy(query, incident_id, index, chosen), update=update,
+    )
 
-    outcome = await asyncio.to_thread(
-        incidents.run_remedy, chosen["action"], chosen.get("target"))
+
+async def _finish_watchdog_remedy(query, incident_id, index, chosen):
+    outcome = await asyncio.to_thread(incidents.run_remedy, incident_id, index)
     incidents.record_choice(incident_id, {
         "choice": chosen["action"], "target": chosen.get("target"),
         "ok": outcome.get("ok"), "by": query.from_user.id,
     })
-
     mark = "✅" if outcome.get("ok") else "⛔️"
     body = esc(str(outcome.get("output", ""))[:900])
     await query.edit_message_text(
@@ -1015,10 +1035,10 @@ async def watchdog_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("Отменено")
     try:
-        incident_id, _ = _parse_callback(query.data)
+        incident_id, _ = _consume_remedy_confirmation(query, context)
         incidents.record_choice(incident_id, {"choice": "cancelled", "by": query.from_user.id})
     except incidents.IncidentError:
-        pass
+        return
     await query.edit_message_text(
         f"{query.message.text_html}\n\n↩️ <i>Отменено, ничего не выполнено.</i>",
         parse_mode='HTML')
@@ -1176,7 +1196,7 @@ def main():
     if not config.TELEGRAM_TOKEN:
         logger.error("TELEGRAM_TOKEN не установлен в config.py")
         return
-    
+
     if not config.OWNER_ID:
         logger.error("OWNER_ID не задан — бот не знает, кого пускать, и не стартует")
         return
@@ -1191,7 +1211,7 @@ def main():
 
     # Группа -1: отсечка посторонних до всех остальных обработчиков.
     application.add_handler(TypeHandler(Update, owner_only), group=-1)
-    
+
     add_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(addserver_start, pattern='^add_server_start$')],
         states={
@@ -1200,7 +1220,7 @@ def main():
         },
         fallbacks=[CommandHandler("cancel", cancel_conversation)],
     )
-    
+
     for name, _, handler in COMMANDS:
         application.add_handler(CommandHandler(name, handler()))
     application.add_handler(CallbackQueryHandler(start_command, pattern='^menu_back$'))

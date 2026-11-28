@@ -188,12 +188,27 @@ def prepare_notice(entry):
 
 def notice_verdict(events):
     severity = "crit" if any(event["to"] == "crit" for event in events) else "warn"
-    return {
-        "severity": severity,
-        "headline": "Требует внимания" if severity == "crit" else "Предупреждение",
-        "options": [{"action": "nothing", "target": None,
-                     "label": "Понятно", "why": "Отметить прочитанным."}],
-    }
+    options = []
+    for event in events:
+        target = event["key"]
+        field = event.get("list_field")
+        if (event["kind"] == "systemd" and field == "failed"
+                and catalog.UNIT_RE.fullmatch(target) and not catalog.UNIT_DENY.match(target)):
+            option = {"action": "restart_unit", "target": target, "label": "Перезапустить службу",
+                      "why": "После проверки журнала можно перезапустить эту службу."}
+        elif (event["kind"] == "docker" and field in ("stopped", "unhealthy")
+              and catalog.CONTAINER_RE.fullmatch(target)):
+            action = "start_container" if field == "stopped" else "restart_container"
+            option = {"action": action, "target": target, "label": "Запустить контейнер" if field == "stopped"
+                      else "Перезапустить контейнер", "why": "Действие доступно после проверки журнала."}
+        else:
+            continue
+        options.append(option)
+        break
+    options.append({"action": "nothing", "target": None,
+                    "label": "Понятно", "why": "Отметить прочитанным."})
+    return {"severity": severity, "headline": "Требует внимания" if severity == "crit"
+            else "Предупреждение", "options": options}
 
 
 def prune_incidents():

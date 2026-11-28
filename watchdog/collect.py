@@ -467,7 +467,7 @@ class Collector:
             url = agent_auth.status_url(ip)
         except ValueError as exc:
             return dict(entry, reachable=False, error=str(exc))
-        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        proxy = agent_auth.agent_proxy()
         routes = [("напрямую",
                    urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoAgentRedirect()),
                    REMOTE_DIRECT_TIMEOUT)]

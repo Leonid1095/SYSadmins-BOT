@@ -68,11 +68,9 @@ def option(incident_id, index):
     return result, options[index]
 
 
-def run_remedy(action, target=None):
-    """Зовёт root-исполнителя. Он же и решает, позволено ли это."""
-    cmd = ["sudo", "-n", REMEDY, action]
-    if target:
-        cmd.append(target)
+def run_remedy(incident_id, index):
+    """The privileged helper reads the incident and chooses the actual command."""
+    cmd = ["sudo", "-n", REMEDY, "--incident", incident_id, str(index)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=REMEDY_TIMEOUT)
     except subprocess.TimeoutExpired:

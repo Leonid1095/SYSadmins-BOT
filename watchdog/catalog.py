@@ -29,7 +29,7 @@ CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
 # к машине; остальное здесь такого же рода: чинить это должен человек глазами.
 UNIT_DENY = re.compile(
     r"^(ssh(?:d)?(?:@.*)?|systemd-.*|dbus.*|network(?:ing|d)?|NetworkManager"
-    r"|wg-quick@.*|xray-bridge|crowdsec|fail2ban|ufw|firewalld)\.(service|socket|timer)$"
+    r"|wg-quick@.*|xray-bridge|plgames-ipv4-options-guard|crowdsec|fail2ban|ufw|firewalld)\.(service|socket|timer)$"
 )
 
 CMD_TIMEOUT = 120

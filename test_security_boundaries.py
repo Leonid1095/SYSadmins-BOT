@@ -358,7 +358,7 @@ class RuntimeAndInstallBoundary(unittest.TestCase):
         try:
             url = f'http://127.0.0.1:{server.server_port}/status'
             with patch.object(agent_auth, 'status_url', return_value=url), \
-                 patch.dict(os.environ, {'NO_PROXY':'*', 'HTTPS_PROXY':'', 'https_proxy':''}):
+                 patch.object(agent_auth, 'agent_proxy', return_value=None):
                 remote = collect.Collector()._probe_agent('8.8.8.8', 'fake')
                 text = asyncio.run(bot.fetch_server_status('test', {'server_ip':'8.8.8.8','secret_key':'fake'}, '1'))
             self.assertFalse(remote['reachable'])

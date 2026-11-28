@@ -140,6 +140,11 @@ def verify(secret, method, path, headers, nonce_cache, now=None):
     return True, ""
 
 
+def agent_proxy():
+    return (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+
+
 def status_url(ip):
     """Only literal public IPv4 is accepted, even when reading a saved entry."""
     try:

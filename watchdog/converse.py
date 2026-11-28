@@ -110,16 +110,28 @@ class AskError(Exception):
 
 
 def _dialogue_path(incident_dir):
-    return os.path.join(incident_dir, "dialogue.jsonl")
+    return os.path.join(_work_dir(incident_dir), "dialogue.jsonl")
+
+
+def _work_dir(incident_dir):
+    separate = os.environ.get("WATCHDOG_ASK_STATE_DIR")
+    if separate:
+        return os.path.join(separate, os.path.basename(incident_dir.rstrip("/")))
+    return incident_dir
 
 
 def history(incident_dir):
-    """Прошлые вопросы и ответы по этому инциденту."""
-    try:
-        with open(_dialogue_path(incident_dir), encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
-    except (OSError, json.JSONDecodeError):
-        return []
+    """Read the old history as well as the isolated worker's new history."""
+    paths = dict.fromkeys((os.path.join(incident_dir, "dialogue.jsonl"),
+                          _dialogue_path(incident_dir)))
+    records = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                records.extend(json.loads(line) for line in f if line.strip())
+        except (OSError, json.JSONDecodeError):
+            continue
+    return records
 
 
 def _record(incident_dir, entry):
@@ -134,7 +146,7 @@ def _record(incident_dir, entry):
 
 def _day_counter_path(incident_dir):
     """Суточный счётчик лежит рядом с инцидентами, а не внутри одного из них."""
-    return os.path.join(os.path.dirname(incident_dir.rstrip("/")), ".ask-quota.json")
+    return os.path.join(os.path.dirname(_work_dir(incident_dir).rstrip("/")), ".ask-quota.json")
 
 
 class _Lock:
@@ -164,7 +176,7 @@ def _check_and_bump_daily_quota(incident_dir):
     path = _day_counter_path(incident_dir)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     # All incidents share this counter. A second worker must not lose increments.
-    with _Lock(os.path.dirname(incident_dir.rstrip("/"))):
+    with _Lock(os.path.dirname(path)):
         try:
             data = safe_files.read_json(path)
         except FileNotFoundError:
@@ -235,7 +247,10 @@ def ask(incident_dir, question):
     Бот эту функцию не вызывает: у него нет credentials подписки.
     """
     question = _validate(incident_dir, question)
-    with _Lock(incident_dir):
+    workspace = _work_dir(incident_dir)
+    if workspace != incident_dir:
+        os.makedirs(workspace, mode=0o750, exist_ok=True)
+    with _Lock(workspace):
         question = _validate(incident_dir, question)
         _check_and_bump_daily_quota(incident_dir)
         past = history(incident_dir)
