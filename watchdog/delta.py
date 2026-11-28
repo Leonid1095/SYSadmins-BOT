@@ -359,14 +359,15 @@ class DeltaBuilder:
 
     def operational_status(self, facts):
         for kind, label in (("offsite", "Внешняя резервная копия"), ("restart_loop", None),
-                            ("external_sites", None)):
+                            ("external_sites", None), ("pilot", None)):
             for target, row in (facts.get(kind) or {}).items():
                 if row["band"] is None:
                     continue
                 slot = f"{kind}.{target}"
                 was = self.previous_bands.get(slot, "ok")
                 self.bands[slot] = row["band"]
-                self._emit(kind, label or target, was, row["band"], row["detail"], slot=slot)
+                subject = "Проверка восстановления бэкапа" if kind == "offsite" and target == "restore" else label
+                self._emit(kind, subject or target, was, row["band"], row["detail"], slot=slot)
 
     def remote(self, facts):
         """Доступность удалённых серверов и их метрики.
@@ -571,6 +572,9 @@ def save_state(state):
 def compare(snapshot, state):
     facts = snapshot.get("facts", {})
     skip = ignored()
+    for unit, row in (facts.get("pilot") or {}).items():
+        if row.get("status") != "unknown":
+            skip["systemd"] = [*skip["systemd"], unit]
 
     if state is None:
         # Первый запуск: запоминаем базу и молчим.

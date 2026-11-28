@@ -40,7 +40,7 @@ KIND_NAME = {
     "plgamesbot": "Канал", "plgamesbot_public": "Витрина",
     "civ4": "Civilization",
     "coverage": "Мониторинг", "offsite": "Резервная копия", "restart_loop": "Служба",
-    "external_sites": "Доступ снаружи",
+    "external_sites": "Доступ снаружи", "pilot": "Локальный агент",
 }
 
 # Для этих видов ключ совпадает с названием и повторять его незачем: строка
@@ -158,6 +158,7 @@ NEXT_STEP = {
     "offsite": "Проверьте журнал plgames-offsite-backup.service и очередь внешней загрузки.",
     "restart_loop": "Откройте журнал службы и найдите первую ошибку перед перезапусками.",
     "external_sites": "Проверьте публичный DNS, сертификат и доступ к адресу из внешней сети.",
+    "pilot": "Проверьте состояние локального агента и причину отказа его штатного восстановления.",
     "civ4": "Если игроки ещё в комнате, попросите затронутых игроков переподключиться.",
     "plgamesbot": "Проверьте, отвечает ли бот в чате канала.",
     "plgamesbot_public": "Проверьте, какие каналы сейчас видны в публичном списке.",
@@ -175,7 +176,13 @@ def plain_notice(result):
         lines.append(f"• Пока нет свежих данных: {names}.")
     if len(events) > 5:
         lines.append(f"• Ещё {len(events) - 5} событий в этом инциденте.")
-    report = result.get("triage")
+    decision = result.get("duty_decision") or {}
+    diagnosis = decision.get("diagnosis") or {}
+    if diagnosis and diagnosis.get("summary"):
+        lines += ["", "<b>Что проверил Сторож</b>", esc(str(diagnosis["summary"])[:600])]
+        if diagnosis.get("scope"):
+            lines.append(esc(str(diagnosis["scope"])[:350]))
+    report = result.get("triage") or decision.get("review")
     if report:
         lines += ["", "<b>Разбор Сторожа</b>"]
         if report.get("status") == "reviewed":
@@ -192,6 +199,8 @@ def plain_notice(result):
     steps = [NEXT_STEP[kind] for kind in kinds if kind in NEXT_STEP]
     if steps:
         lines += ["", "<b>Что проверить</b>", *[esc(step) for step in steps[:3]]]
+    if decision.get("question"):
+        lines += ["", "<b>Нужно твоё решение</b>", esc(str(decision["question"])[:320])]
     lines += ["", "<i>Ответьте на сообщение, если нужен разбор.</i>",
               f"<code>{esc(result['incident'])}</code>"]
     return "\n".join(lines)
@@ -371,6 +380,7 @@ def deduplicate_pending(notices):
 
 
 def deliver(state=None):
+    import duty
     import triage
 
     token = os.environ.get("TELEGRAM_TOKEN", "")
@@ -382,6 +392,8 @@ def deliver(state=None):
         names = sorted(name for name in os.listdir(PENDING_DIR) if name.endswith(".json"))
     except FileNotFoundError:
         return 0
+    managed = state is not None and duty.enabled()
+    now = time.time()
     status = 0
     notices = []
     for name in names:
@@ -398,8 +410,17 @@ def deliver(state=None):
                 os.unlink(path)
                 continue
             if state is not None:
-                pending = current_notice(pending, state)
+                original = pending
+                pending = current_notice(original, state)
                 if pending is None:
+                    if managed:
+                        events = original.get("events") or []
+                        verified = events and all(
+                            alert_policy.band_at(event, state["bands"], state["facts"]) == "ok"
+                            for event in events)
+                        duty.record(original, "recovered" if verified else "expired",
+                                    "Состояние проверено новым снимком." if verified
+                                    else "Истёк срок доставки предупреждения.", now)
                     os.unlink(path)
                     continue
                 if not pending:
@@ -423,13 +444,19 @@ def deliver(state=None):
         notices.sort(key=priority)
     attempts = 0
     urgent_reviews = []
+    delivered = duty.delivered(state["facts"], state["bands"]) if managed and notices else {}
     for path, pending in notices:
         if attempts >= 3:
             break
         try:
+            reply = None
+            if managed:
+                pending, reply = prepare_decision(path, pending, delivered, state, now)
+                if not pending:
+                    continue
             critical = pending["verdict"]["severity"] == "crit"
             meta = pending.get("meta", {})
-            if meta.get("review_group") and not critical:
+            if not managed and meta.get("review_group") and not critical:
                 report = triage.review(pending)
                 if triage.can_wait(pending, report):
                     if time.time() - report["at"] < triage.RECHECK_SECONDS:
@@ -446,6 +473,7 @@ def deliver(state=None):
                 "text": _message_text(pending),
                 "parse_mode": "HTML",
                 "reply_markup": keyboard(pending),
+                "reply_parameters": {"message_id": reply, "allow_sending_without_reply": True} if reply else None,
                 "disable_web_page_preview": "true",
             })
             if not response.get("ok"):
@@ -458,9 +486,15 @@ def deliver(state=None):
             message_id = response["result"]["message_id"]
             remember(pending.get("incident_dir"), message_id)
             os.unlink(path)
+            if managed:
+                duty.record(pending, "notified", pending["duty_decision"]["question"], now)
+                for event in pending["events"]:
+                    delivered[alert_policy.target_id(event)] = {
+                        "incident": pending["incident"], "message": message_id, "severity": event["severity"],
+                    }
             print(json.dumps({"delivered": True, "incident": pending["incident"],
                               "message_id": message_id}, ensure_ascii=False))
-            if critical and meta.get("review_group"):
+            if not managed and critical and meta.get("review_group"):
                 urgent_reviews.append((pending, message_id))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"notify: сбой очереди — {scrub(str(exc))}", file=sys.stderr)
@@ -481,6 +515,34 @@ def deliver(state=None):
             except OSError as exc:
                 print(f"notify: разбор не записан — {scrub(str(exc))}", file=sys.stderr)
     return status
+
+
+def prepare_decision(path, notice, delivered, state, now):
+    import duty
+    from analyst import notice_verdict
+
+    events, linked = duty.unique_events(notice, delivered)
+    if not events:
+        unknown = notice.get("awaiting_data") or []
+        duty.record(notice, "linked", f"Уже есть карточка {linked[0]['incident']}.", now)
+        if unknown:
+            safe_files.atomic_json(path, dict(notice, events=unknown))
+        else:
+            os.unlink(path)
+        return None, None
+
+    if len(events) != len(notice["events"]):
+        notice = dict(notice, events=events, verdict=notice_verdict(events))
+        safe_files.atomic_json(path, dict(notice, events=events + (notice.get("awaiting_data") or [])))
+    diagnosis, review = duty.reports(notice["incident"], events, now)
+    hold = duty.on_hold(notice, state["facts"], diagnosis, review, now)
+    if hold:
+        duty.record(notice, "observing", hold, now)
+        return None, None
+    pending = dict(notice, duty_decision=duty.decision(notice, diagnosis, review))
+    duty.record(pending, "requires_owner", pending["duty_decision"]["question"], now)
+    reply = linked[0]["message"] if linked else None
+    return pending, reply
 
 
 def current_notice(pending, state):

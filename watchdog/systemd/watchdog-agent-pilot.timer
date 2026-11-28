@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify the local stateless telemetry agent every 30 seconds
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

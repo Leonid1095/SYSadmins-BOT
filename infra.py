@@ -303,6 +303,10 @@ def render_overview(snapshot):
     if offsite:
         lines.append(f"{MARK[offsite['band']]} <b>Резервная копия вне сервера</b> — "
                      f"{esc(offsite['detail'])}")
+    restore = (facts.get("offsite") or {}).get("restore")
+    if restore:
+        lines.append(f"{MARK[restore['band']]} <b>Пробное восстановление</b> — "
+                     f"{esc(restore['detail'])}")
 
     security = snapshot.get("facts", {}).get("security") or {}
     if security:

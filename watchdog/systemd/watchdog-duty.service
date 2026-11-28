@@ -1,0 +1,53 @@
+[Unit]
+Description=PLGames Admin · фоновая диагностика инцидентов
+Documentation=file:/home/plg/telegram-server-bot/docs/watchdog-roadmap.md
+
+[Service]
+Type=oneshot
+User=plg
+Group=watchdog
+WorkingDirectory=/home/plg/telegram-server-bot
+ExecStart=/home/plg/telegram-server-bot/venv/bin/python watchdog/duty_worker.py
+EnvironmentFile=-/etc/watchdog-ai.env
+Environment="HTTPS_PROXY=http://127.0.0.1:18443"
+Environment="HTTP_PROXY=http://127.0.0.1:18443"
+Environment="WATCHDOG_STATE_DIR=/var/lib/watchdog"
+Environment="WATCHDOG_DUTY_REPORTS=/var/lib/watchdog-duty"
+Environment="WATCHDOG_AI_HEALTH_FILE=/var/lib/watchdog-duty/ai-health.json"
+Environment="HOME=/var/lib/watchdog-duty"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+UnsetEnvironment=TELEGRAM_TOKEN TELEGRAM_BOT_TOKEN BOT_TOKEN OWNER_ID
+
+StateDirectory=watchdog-duty
+StateDirectoryMode=0750
+UMask=0027
+TimeoutStartSec=90
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallFilter=~@privileged @debug
+
+BindReadOnlyPaths=/home/plg/telegram-server-bot -/home/plg/.minimax-code
+BindReadOnlyPaths=-/home/plg/.claude/.credentials.json:/var/lib/watchdog-duty/.claude/.credentials.json
+BindPaths=-/home/plg/.minimax -/home/plg/.minimax-code/.mcode-active
+ReadWritePaths=-/home/plg/.minimax -/home/plg/.minimax-code/.mcode-active
+ReadOnlyPaths=-/var/lib/watchdog
+InaccessiblePaths=-/etc/telegram-server-bot.env
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/lxd-installer.socket
+InaccessiblePaths=-/var/snap/lxd/common/lxd/unix.socket -/run/systemd/private
+InaccessiblePaths=-/run/podman -/run/snapd.socket -/run/dbus/system_bus_socket

@@ -1,0 +1,30 @@
+[Unit]
+Description=Watchdog recovery for the local stateless telemetry agent
+After=network.target systemd-journald.service
+
+[Service]
+Type=oneshot
+User=root
+Group=watchdog
+ExecStart=/usr/bin/python3 -E -s -B /usr/local/lib/watchdog-pilot/agent_pilot.py
+StateDirectory=watchdog-pilot
+StateDirectoryMode=0750
+UMask=0027
+TimeoutStartSec=50s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

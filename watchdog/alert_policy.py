@@ -4,7 +4,7 @@ from collections import Counter
 
 DOCKER_FIELDS = {"stopped": "warn", "unhealthy": "crit", "restarting": "crit"}
 REQUIRED = {"disk": "Диски", "systemd": "Службы", "docker": "Контейнеры", "endpoints": "Сайты"}
-STATUS_ROWS = {"coverage", "offsite", "restart_loop", "external_sites"}
+STATUS_ROWS = {"coverage", "offsite", "restart_loop", "external_sites", "pilot"}
 CONFIRMATION_WINDOW = 20 * 60
 REPEAT_WINDOW = 45 * 60
 GROUP_WINDOW = 10 * 60

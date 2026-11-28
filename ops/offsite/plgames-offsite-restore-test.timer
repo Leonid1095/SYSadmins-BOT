@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly isolated restore test of PLGames offsite data
+
+[Timer]
+OnCalendar=Sun *-*-* 09:30:00 UTC
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

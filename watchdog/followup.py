@@ -289,6 +289,26 @@ def due(track, created_ts, now):
     return True, sent + 1 == len(SCHEDULE)
 
 
+def attach_diagnosis(result, events, original, now, token, owner):
+    import duty
+
+    previous = result.get("duty_decision") or {}
+    diagnosis, review = duty.reports(result["incident"], events, now)
+    fresh_diagnosis = diagnosis and not previous.get("diagnosis")
+    fresh_review = review.get("status") == "reviewed" and previous.get("review", {}).get("status") != "reviewed"
+    if not (fresh_diagnosis or fresh_review):
+        return
+    amended = dict(result, duty_decision=duty.decision(
+        result, diagnosis or previous.get("diagnosis", {}), review or previous.get("review", {})))
+    reply = notify.api_call(token, "editMessageText", {
+        "chat_id": owner, "message_id": original, "text": notify._message_text(amended),
+        "parse_mode": "HTML", "reply_markup": notify.keyboard(amended),
+        "disable_web_page_preview": "true",
+    })
+    if reply.get("ok"):
+        _write_json(os.path.join(result["incident_dir"], "verdict.json"), amended)
+
+
 def process(incident_dir, bands, facts, now, token, owner, reminded=None):
     result = _read_json(os.path.join(incident_dir, "verdict.json"))
     if not isinstance(result, dict) or "verdict" not in result:
@@ -318,7 +338,15 @@ def process(incident_dir, bands, facts, now, token, owner, reminded=None):
             return "не доставлено"
         track.update(state="closed", at=now)
         _write_json(path, track)
+        if result.get("duty_decision"):
+            import duty
+
+            duty.record(result, "recovered", "Рабочая функция подтверждена свежими данными.", now)
         return "closed"
+
+    if (original and result.get("duty_decision") and all(band in ("warn", "crit") for band in current)
+            and not acknowledged(incident_dir)):
+        attach_diagnosis(result, events, original, now, token, owner)
 
     was_critical = any(event.get("severity") == "crit" for event in events)
     if not was_critical:

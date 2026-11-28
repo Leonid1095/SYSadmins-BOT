@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import operational
+import duty
 
 # Таймауты жёсткие сознательно: сторож ходит по таймеру каждые 5 минут, и
 # зависший smartctl не должен наложиться на следующий запуск.
@@ -262,8 +263,12 @@ class Collector:
         path = os.environ.get("WATCHDOG_OFFSITE_RECEIPT")
         if path is None and not operational.OFFSITE_TIMER.is_file():
             return None
-        return {"external": operational.offsite_status(
-            Path(path) if path else operational.OFFSITE_RECEIPT, datetime.now(timezone.utc))}
+        now = datetime.now(timezone.utc)
+        rows = {"external": operational.offsite_status(
+            Path(path) if path else operational.OFFSITE_RECEIPT, now)}
+        if operational.RESTORE_TIMER.is_file():
+            rows["restore"] = operational.restore_status(operational.RESTORE_RECEIPT, now)
+        return rows
 
     def docker(self):
         """Контейнеры не в порядке, разложенные по типу беды."""
@@ -862,6 +867,12 @@ def collect():
     c.detect("temperature", c.temperature)
     c.detect("systemd", c.systemd)
     c.detect("offsite", c.offsite)
+    if duty.enabled():
+        if "offsite" in c.facts:
+            from diagnostics import offsite_job
+
+            c.detect("offsite_job", offsite_job)
+        c.detect("pilot", lambda: duty.pilot_facts(time.time()) or None)
     c.detect("docker", c.docker)
     c.detect("smart", c.smart)
     c.detect("endpoints", c.endpoints)

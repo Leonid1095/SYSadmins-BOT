@@ -7,6 +7,8 @@ from pathlib import Path
 
 OFFSITE_RECEIPT = Path("/mnt/hdd/plgames-ops/offsite-spool/last-success.json")
 OFFSITE_TIMER = Path("/etc/systemd/system/plgames-offsite-backup.timer")
+RESTORE_TIMER = Path("/etc/systemd/system/plgames-offsite-restore-test.timer")
+RESTORE_RECEIPT = OFFSITE_RECEIPT.with_name("last-restore.json")
 OFFSITE_WARN_HOURS = 26
 OFFSITE_CRIT_HOURS = 30
 RESTART_WINDOW_SECONDS = 15 * 60
@@ -34,6 +36,25 @@ def offsite_status(path, now):
     return {"band": band, "age_hours": int(hours),
             "detail": f"Последняя подтверждённая внешняя копия содержит данные за {moment:%d.%m %H:%M} UTC. "
                       f"Возраст данных — {hours:.1f} ч."}
+
+
+def restore_status(path, now):
+    checks = ("remote_download", "all_sha256", "gpg_decryption",
+              "restored_plgamesbot_sqlite", "host_pg_restored")
+    try:
+        with path.open(encoding="utf-8") as stream:
+            receipt = json.load(stream)
+        snapshot = datetime.strptime(receipt["snapshot"], "offsite-%Y%m%dT%H%M%SZ").replace(
+            tzinfo=timezone.utc)
+        checked = datetime.fromisoformat(str(receipt["checked_at"]).replace("Z", "+00:00"))
+        if not snapshot <= checked <= now or not all(receipt.get(check) is True for check in checks):
+            raise ValueError("restore did not complete")
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"band": "crit", "detail": "Нет квитанции об успешном пробном восстановлении."}
+    days = (now - checked).total_seconds() / 86400
+    band = "crit" if days >= 9 else "warn" if days >= 8 else "ok"
+    return {"band": band, "detail": f"Копия за {snapshot:%d.%m %H:%M} UTC восстановлена "
+                                   f"в изолированной среде {checked:%d.%m %H:%M} UTC."}
 
 
 def restart_status(observations, previous, now):

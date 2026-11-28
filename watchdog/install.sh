@@ -90,7 +90,7 @@ install -m 440 -o root -g root "$TMP_SUDO" /etc/sudoers.d/watchdog
 rm -f "$TMP_SUDO"
 
 echo "▸ Проверка юнитов и подготовка миграции"
-systemd-analyze verify --recursive-errors=no "$REPO"/watchdog/systemd/*
+systemd-analyze verify --recursive-errors=no "$REPO"/watchdog/systemd/{watchdog.service,watchdog.timer,watchdog-ask.service,watchdog-ask.path,telegram-server-bot.service}
 MIGRATION_DIR=$(mktemp -d)
 install -m 600 -o root -g root "$REPO/watchdog/secure-state.py" "$MIGRATION_DIR/secure-state.py"
 active_units=()

@@ -3,6 +3,12 @@ set -euo pipefail
 umask 077
 spool=/mnt/hdd/plgames-ops/offsite-spool
 findmnt -rn -M /mnt/hdd -t ext4 >/dev/null
+case "${1:-}" in
+    ''|--write-receipt) ;;
+    *) printf 'Expected --write-receipt or no argument\n' >&2; exit 2 ;;
+esac
+exec 9>"$spool/.restore.lock"
+flock -n 9 || exit 75
 receipt="$spool/last-success.json"
 tag=$(jq -er '.snapshot | select(test("^offsite-[0-9]{8}T[0-9]{6}Z$"))' "$receipt")
 signature=$(jq -er '.sha256sums | select(test("^[0-9a-f]{64}$"))' "$receipt")
@@ -24,6 +30,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cd -- "$work"
+mkdir -m 0700 "$work/gnupg"
+export GNUPGHOME="$work/gnupg"
 /home/plg/.local/bin/gh release download "$tag" --repo "$repo" --dir "$work"
 printf '%s  SHA256SUMS\n' "$signature" | sha256sum -c --status -
 sha256sum -c --status SHA256SUMS
@@ -75,4 +83,10 @@ restore_role=offsite_verify_$(date -u +%Y%m%d%H%M%S)
 pg_databases=$("$pgbin/psql" -XAt --no-password --host="$work/pgsocket" --username="$restore_role" --dbname=postgres \
     --command='SELECT count(*) FROM pg_database WHERE NOT datistemplate;')
 [[ "$pg_databases" =~ ^[1-9][0-9]*$ ]]
-jq -nc --arg snapshot "$tag" --arg checked_at "$(date -u +%FT%TZ)" --argjson pg_databases "$pg_databases" '{snapshot:$snapshot,checked_at:$checked_at,remote_download:true,all_sha256:true,gpg_decryption:true,restored_plgamesbot_sqlite:true,host_pg_dump_validated:true,host_pg_restored:true,host_pg_database_count:$pg_databases}'
+report=$(jq -nc --arg snapshot "$tag" --arg checked_at "$(date -u +%FT%TZ)" --argjson pg_databases "$pg_databases" \
+    '{snapshot:$snapshot,checked_at:$checked_at,remote_download:true,all_sha256:true,gpg_decryption:true,restored_plgamesbot_sqlite:true,host_pg_dump_validated:true,host_pg_restored:true,host_pg_database_count:$pg_databases}')
+if [ "${1:-}" = --write-receipt ]; then
+    printf '%s\n' "$report" > "$work/restore-receipt.json"
+    mv -T -- "$work/restore-receipt.json" "$spool/last-restore.json"
+fi
+printf '%s\n' "$report"
