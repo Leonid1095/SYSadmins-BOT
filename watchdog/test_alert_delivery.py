@@ -27,7 +27,9 @@ def snapshot(disk=60, cpu=45, failed=(), remote=None):
 
 class EventPolicy(unittest.TestCase):
     def update(self, sample, previous=None, now=1_700_000_000):
-        return delta.update(sample, previous, now, True)[0]
+        with patch.object(delta.alert_settings, "load",
+                          return_value=dict(delta.alert_settings.DEFAULTS)):
+            return delta.update(sample, previous, now, True)[0]
 
     def test_disk_alert_is_atomic_with_snapshot_and_recovers_without_push(self):
         state = self.update(snapshot())
