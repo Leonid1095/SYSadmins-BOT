@@ -1079,6 +1079,13 @@ async def ask_watchdog(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await thinking.edit_text(f"⚠️ {esc(exc)}", parse_mode='HTML')
         return
 
+    incidents.record_choice(incident_id, {"choice": "question", "by": update.effective_user.id})
+    context.application.create_task(
+        finish_watchdog_question(thinking, incident_id, token), update=update,
+    )
+
+
+async def finish_watchdog_question(thinking, incident_id, token):
     answer = None
     deadline = asyncio.get_running_loop().time() + ASK_TIMEOUT
     try:
@@ -1095,8 +1102,7 @@ async def ask_watchdog(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Ответ по инциденту %s не пришёл за %s c", incident_id, ASK_TIMEOUT)
         await thinking.edit_text(
             "⏳ Аналитик не ответил за отведённое время.\n\n"
-            "Обычно это значит, что служба ответов не запущена. Проверьте:\n"
-            "<code>systemctl status watchdog-ask.path</code>",
+            "Данные инцидента остаются доступны. Попробуйте позднее или проверьте журнал службы ответов.",
             parse_mode='HTML')
         return
 

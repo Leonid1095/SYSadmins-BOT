@@ -188,6 +188,8 @@ class DeltaTest(unittest.TestCase):
         self.run_delta(snapshot())
         events = self.events_of(snapshot(remote=remote(
             reachable=False, error="агент отвечает 503 — у агента не настроен ключ")))
+        self.assertEqual(len([event for event in events if event["kind"] == "coverage"]), 1)
+        events = [event for event in events if event["kind"] == "remote"]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["kind"], "remote")
         self.assertEqual(events[0]["severity"], "crit")
@@ -210,6 +212,8 @@ class DeltaTest(unittest.TestCase):
         self.run_delta(snapshot())
         events = self.events_of(snapshot(remote=remote(
             reachable=False, error="молчит", disk_pct=99.0)))
+        self.assertEqual(len([event for event in events if event["kind"] == "coverage"]), 1)
+        events = [event for event in events if event["kind"] == "remote"]
         self.assertEqual(len(events), 1)
         self.assertIn("молчит", events[0]["detail"])
 

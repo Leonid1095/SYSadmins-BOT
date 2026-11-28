@@ -29,7 +29,7 @@ def make_incident(root, name="20260908T120000Z", severity="crit", events=None,
     os.makedirs(path, exist_ok=True)
     events = events if events is not None else [{
         "kind": "disk", "key": "root", "from": "warn", "to": "crit",
-        "severity": "crit", "slot": "disk.root.pct", "detail": "занято 94%",
+        "severity": severity, "slot": "disk.root.pct", "detail": "занято 94%",
     }]
     verdict = {
         "analysed": True,
@@ -49,6 +49,8 @@ def make_incident(root, name="20260908T120000Z", severity="crit", events=None,
         json.dump(verdict, f)
     with open(os.path.join(path, "facts.json"), "w", encoding="utf-8") as f:
         json.dump({"facts": facts if facts is not None else {"disk": {"root": {"pct": 94}}}}, f)
+    with open(os.path.join(path, "message.json"), "w", encoding="utf-8") as f:
+        json.dump({"message_id": 100}, f)
     # Момент создания берётся из created_at; mtime — запасной путь.
     os.utime(os.path.join(path, "verdict.json"), (created, created))
     return path
@@ -76,6 +78,9 @@ class FollowupTest(unittest.TestCase):
         patch = mock.patch.object(followup, "send", self.sent)
         patch.start()
         self.addCleanup(patch.stop)
+        edit_patch = mock.patch.object(followup, "edit_status", return_value=True)
+        self.edited = edit_patch.start()
+        self.addCleanup(edit_patch.stop)
         self.addCleanup(self.tmp.cleanup)
 
     def run_once(self, path, at, bands=None, facts=None):
@@ -92,40 +97,25 @@ class FollowupTest(unittest.TestCase):
         self.assertEqual(self.run_once(path, T0 + 9 * 60), "ждём")
         self.assertEqual(self.sent, [])
 
-    def test_через_десять_минут_напоминает(self):
+    def test_через_тридцать_минут_напоминает(self):
         path = make_incident(self.root)
-        self.assertEqual(self.run_once(path, T0 + 10 * 60), "напомнили")
+        self.assertEqual(self.run_once(path, T0 + 29 * 60), "ждём")
+        self.assertEqual(self.run_once(path, T0 + 30 * 60), "напомнили")
         self.assertEqual(len(self.sent), 1)
-        self.assertIn("Без ответа 10 мин", self.sent[0]["text"])
+        self.assertIn("Проблема остаётся 30 мин", self.sent[0]["text"])
 
-    def test_вторая_пауза_длиннее_первой(self):
-        """10 мин → 30 мин: через 20 минут после первого напоминания рано."""
+    def test_напоминание_одно_за_эпизод(self):
         path = make_incident(self.root)
-        self.run_once(path, T0 + 10 * 60)
-        self.assertEqual(self.run_once(path, T0 + 30 * 60), "ждём")
-        self.assertEqual(self.run_once(path, T0 + 40 * 60), "напомнили")
-        self.assertEqual(len(self.sent), 2)
+        at = T0 + followup.SCHEDULE[0]
+        self.assertEqual(self.run_once(path, at), "напомнили")
+        self.assertEqual(self.run_once(path, at + 5 * 60), "exhausted")
+        self.assertEqual(len(self.sent), 1)
 
-    def test_не_больше_шести_напоминаний(self):
+    def test_без_первого_уведомления_напоминание_не_уходит(self):
         path = make_incident(self.root)
-        at = T0
-        for pause in followup.SCHEDULE:
-            at += pause
-            self.assertEqual(self.run_once(path, at), "напомнили")
-        self.assertEqual(len(self.sent), len(followup.SCHEDULE))
-
-        # Дальше — тишина, сколько бы времени ни прошло.
-        self.assertEqual(self.run_once(path, at + 10 * 86400), "exhausted")
-        self.assertEqual(len(self.sent), len(followup.SCHEDULE))
-
-    def test_последнее_напоминание_предупреждает_что_оно_последнее(self):
-        path = make_incident(self.root)
-        at = T0
-        for pause in followup.SCHEDULE:
-            at += pause
-            self.run_once(path, at)
-        self.assertIn("последнее напоминание", self.sent[-1]["text"])
-        self.assertNotIn("последнее напоминание", self.sent[0]["text"])
+        os.unlink(os.path.join(path, "message.json"))
+        self.assertEqual(self.run_once(path, T0 + 45 * 60), "ждём")
+        self.assertEqual(self.sent, [])
 
     # --- Поводы замолчать ---------------------------------------------------
 
@@ -147,7 +137,7 @@ class FollowupTest(unittest.TestCase):
         """Пустой choices.jsonl мог остаться от неудачной записи."""
         path = make_incident(self.root)
         open(os.path.join(path, "choices.jsonl"), "w").close()
-        self.assertEqual(self.run_once(path, T0 + 10 * 60), "напомнили")
+        self.assertEqual(self.run_once(path, T0 + 30 * 60), "напомнили")
 
     def test_поломка_ушла_сама_закрывает_инцидент(self):
         path = make_incident(self.root)
@@ -157,42 +147,37 @@ class FollowupTest(unittest.TestCase):
         self.assertEqual(result, "closed")
         self.assertEqual(track_of(path)["state"], "closed")
 
-    def test_закрытие_без_единого_напоминания_молчит(self):
-        """Про возврат в норму владелец и так получит обычный разбор.
-        Второе сообщение об одном и том же — снова спам."""
+    def test_пропуск_измерения_оставляет_инцидент_открытым(self):
         path = make_incident(self.root)
-        self.run_once(path, T0 + 60, bands={"disk.root.pct": "ok"}, facts={})
+        self.assertEqual(
+            self.run_once(path, T0 + 60, bands={"disk.root.pct": "ok"}, facts={}),
+            "нет данных",
+        )
         self.assertEqual(self.sent, [])
+        self.edited.assert_not_called()
 
-    def test_закрытие_после_напоминаний_сообщается(self):
+    def test_закрытие_правит_исходное_сообщение(self):
         path = make_incident(self.root)
-        self.run_once(path, T0 + 10 * 60)
-        self.run_once(path, T0 + 3600, bands={"disk.root.pct": "ok"},
-                      facts={"disk": {"root": {"pct": 40}}})
-        self.assertEqual(len(self.sent), 2)
-        self.assertIn("Закрылось само", self.sent[-1]["text"])
+        self.run_once(path, T0 + 30 * 60)
+        self.assertEqual(self.run_once(path, T0 + 3600, bands={"disk.root.pct": "ok"},
+                                      facts={"disk": {"root": {"pct": 40}}}), "closed")
+        self.assertEqual(len(self.sent), 1)
+        self.edited.assert_called_once()
+        self.assertTrue(self.edited.call_args.kwargs["recovered"])
 
     def test_старый_инцидент_не_дожимается_задним_числом(self):
-        """Окно напоминаний прошло целиком — начинать его поздно.
-
-        Ровно этот случай нашёлся на живых данных перед включением: два крита
-        с прошлой ночи получили бы по шесть напоминаний о том, что владелец
-        уже знает."""
         path = make_incident(self.root)
         self.assertEqual(self.run_once(path, T0 + followup.STALE_AFTER + 60),
-                         "просрочен")
+                         "окно напоминаний прошло")
         self.assertEqual(self.sent, [])
-        self.assertEqual(track_of(path)["state"], "stale")
 
-    def test_начатый_вовремя_дожим_доводится_до_конца(self):
-        """Просрочка судит только по первому взгляду: если напоминания уже
-        пошли, они идут по расписанию, даже когда общий срок вышел."""
+    def test_переход_в_жёлтую_полосу_правит_сообщение_без_закрытия(self):
         path = make_incident(self.root)
-        at = T0
-        for pause in followup.SCHEDULE:
-            at += pause
-            self.assertEqual(self.run_once(path, at), "напомнили")
-        self.assertEqual(len(self.sent), len(followup.SCHEDULE))
+        self.assertEqual(self.run_once(path, T0 + 3600, bands={"disk.root.pct": "warn"},
+                                      facts={"disk": {"root": {"pct": 84}}}), "предупреждение")
+        self.edited.assert_called_once()
+        self.assertFalse(self.edited.call_args.kwargs["recovered"])
+        self.assertEqual(self.sent, [])
 
     def test_warn_не_дожимается(self):
         """Дожим только для крита: напоминать о жёлтом — вернуть спам."""
@@ -205,7 +190,8 @@ class FollowupTest(unittest.TestCase):
     def test_состояние_берётся_из_полос(self):
         event = {"kind": "disk", "key": "root", "slot": "disk.root.pct", "severity": "crit"}
         self.assertTrue(followup.still_broken(event, {"disk.root.pct": "crit"}, {}))
-        self.assertFalse(followup.still_broken(event, {"disk.root.pct": "ok"}, {}))
+        self.assertFalse(followup.still_broken(event, {"disk.root.pct": "ok"},
+                                               {"disk": {"root": {"pct": 40}}}))
 
     def test_списочные_события_проверяются_по_фактам(self):
         """У упавшего юнита нет полосы — есть присутствие в списке failed."""
@@ -308,12 +294,12 @@ class FollowupTest(unittest.TestCase):
         text = followup.render_reminder(result, ["диск <script>"], 600, False)
         self.assertNotIn("<script>", text)
         self.assertNotIn("<b>злой</b>", text)
-        self.assertIn("&lt;b&gt;злой", text)
+        self.assertIn("&lt;script&gt;", text)
 
     def test_напоминание_несёт_те_же_кнопки(self):
         """Смысл дожима — не «мы всё ещё здесь», а возможность починить."""
         path = make_incident(self.root)
-        self.run_once(path, T0 + 10 * 60)
+        self.run_once(path, T0 + 30 * 60)
         keyboard = self.sent[0]["keyboard"]
         self.assertTrue(keyboard["inline_keyboard"])
         self.assertTrue(keyboard["inline_keyboard"][0][0]["callback_data"]
@@ -323,7 +309,7 @@ class FollowupTest(unittest.TestCase):
         path = make_incident(self.root)
         with open(os.path.join(path, "message.json"), "w", encoding="utf-8") as f:
             json.dump({"message_id": 777}, f)
-        self.run_once(path, T0 + 10 * 60)
+        self.run_once(path, T0 + 30 * 60)
         self.assertEqual(self.sent[0]["reply_to"], 777)
 
     def test_время_словами(self):
@@ -345,9 +331,9 @@ class FollowupTest(unittest.TestCase):
         """Иначе отвалившийся мост «съел» бы весь лимит за один проход."""
         path = make_incident(self.root)
         with mock.patch.object(followup, "send", return_value=None):
-            self.assertEqual(self.run_once(path, T0 + 10 * 60), "не доставлено")
+            self.assertEqual(self.run_once(path, T0 + 30 * 60), "не доставлено")
         self.assertFalse(os.path.exists(os.path.join(path, "followup.json")))
-        self.assertEqual(self.run_once(path, T0 + 10 * 60), "напомнили")
+        self.assertEqual(self.run_once(path, T0 + 30 * 60), "напомнили")
 
 
 if __name__ == "__main__":

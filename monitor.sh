@@ -37,6 +37,8 @@ if [ -L "$STATE_FILE" ] || { [ -e "$STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; }; 
     echo "monitor: недопустимый файл состояния" >&2
     exit 1
 fi
+exec 9>"$STATE_DIR/.monitor.lock"
+flock -n 9 || exit 0
 HOSTNAME=$(hostname)
 
 # --- Пороги и цели по умолчанию (можно переопределить в monitor.local.conf) ---
@@ -90,7 +92,8 @@ SMTP_FROM=""       # от кого (по умолчанию = SMTP_USER)
 # Центральный бот хранит данные вне исходников. Отдельная установка монитора
 # использует свой каталог; при отсутствии настроек сохраняются её локальные пороги.
 if [ -z "${BOT_DATA_DIR:-}" ]; then
-    if [ -f "$SCRIPT_DIR/bot.py" ] && [ -d /var/lib/telegram-bot ]; then
+    if { [ "$SCRIPT_DIR" = /usr/local/libexec/plgames-ops ] || [ -f "$SCRIPT_DIR/bot.py" ]; } \
+            && [ -d /var/lib/telegram-bot ]; then
         export BOT_DATA_DIR="/var/lib/telegram-bot"
     else
         export BOT_DATA_DIR="$SCRIPT_DIR"
@@ -114,6 +117,7 @@ if [ -z "$BOT_TOKEN" ] && [ -z "$NTFY_URL" ] && [ -z "$WEBHOOK_URL" ] && [ -z "$
     echo "monitor.sh: не настроен ни один канал уведомлений (Telegram/ntfy/webhook/email)" >&2
     exit 1
 fi
+[[ ${1:-} != --check-config ]] || exit 0
 
 # --- Вспомогательные функции ---
 html_escape() {
@@ -218,18 +222,28 @@ matches_ignore() {
 }
 
 PENDING_FILE="$STATE_DIR/notification.pending"
-if [ -L "$PENDING_FILE" ] || { [ -e "$PENDING_FILE" ] && [ ! -f "$PENDING_FILE" ]; }; then
-    echo "monitor: недопустимая очередь доставки" >&2
-    exit 1
-fi
-if [ -f "$PENDING_FILE" ]; then
-    if notify "$(cat -- "$PENDING_FILE")"; then
-        rm -f -- "$PENDING_FILE"
-    else
-        echo "monitor: доставка не восстановилась; сообщение сохранено" >&2
-        exit 1
-    fi
-fi
+deliver_pending() {
+    local pending age modified now
+    now=$(date +%s)
+    for pending in "$PENDING_FILE" "$STATE_DIR"/alert-*.pending; do
+        [ -f "$pending" ] && [ ! -L "$pending" ] || continue
+        modified=$(stat -c %Y -- "$pending") || continue
+        age=$((now - modified))
+        if [ "$age" -gt 1200 ]; then
+            unlink -- "$pending"
+            continue
+        fi
+        if notify "$(cat -- "$pending")"; then
+            unlink -- "$pending"
+        else
+            echo "monitor: каналы доставки недоступны, алерт сохранён" >&2
+            return 1
+        fi
+        # At most one push per pass, including after an outage.
+        return 0
+    done
+    return 0
+}
 
 # --- Разделение ролей со сторожем -------------------------------------------
 #
@@ -294,23 +308,24 @@ else
 fi
 
 # --- 1.1 ДИСК (/): аварийная полоса ---
-# И блок выше, и сторож сообщают о переходе в «критично» один раз и дальше
-# молчат: 13.10.2026 диск дошёл до 96% без единого напоминания, а с 100%
-# начинают падать базы. Выше DISK_EMERG шлём сами, мимо сторожа: при каждом
-# новом проценте и не реже раза в DISK_REMIND_SEC, пока не освободят место.
-DISK_EMERG_FILE="$STATE_DIR/disk_emerg_last"   # «<epoch> <процент>» последней тревоги
+# The reserve reports 95%, 98%, and 100%; a one-point change within a
+# band does not generate another push. The previous file stored raw percent.
+DISK_EMERG_FILE="$STATE_DIR/disk_emerg_last"
 if [ -n "$DISK_PERCENT" ] && [ "$DISK_PERCENT" -ge "$DISK_EMERG" ]; then
     disk_last_ts=""; disk_last_pct=""
     [ -r "$DISK_EMERG_FILE" ] && read -r disk_last_ts disk_last_pct < "$DISK_EMERG_FILE"
     disk_now_ts=$(date +%s)
-    if [ -z "$disk_last_ts" ] || [ "$DISK_PERCENT" -gt "${disk_last_pct:-0}" ] \
+    disk_band="$DISK_EMERG"
+    if [ "$DISK_PERCENT" -ge 100 ]; then disk_band=100
+    elif [ "$DISK_PERCENT" -ge 98 ] && [ "$DISK_EMERG" -le 98 ]; then disk_band=98; fi
+    if [ -z "$disk_last_ts" ] || [ "$disk_band" -gt "${disk_last_pct:-0}" ] \
        || [ $(( disk_now_ts - disk_last_ts )) -ge "$DISK_REMIND_SEC" ]; then
         DISK_FREE_H=$(df -h / | awk 'NR==2{print $4}')
-        add_alert_own "🆘 <b>Диск заполнен на ${DISK_PERCENT}%</b>, свободно ${DISK_FREE_H}. На 100% встанут базы и сервисы. Что растёт: <code>sudo du -xh --max-depth=2 / | sort -rh | head</code>, <code>docker system df</code>. Напомню через $((DISK_REMIND_SEC / 3600)) ч или при следующем проценте."
-        echo "$disk_now_ts $DISK_PERCENT" > "$DISK_EMERG_FILE"
+        add_alert_own "🆘 <b>На системном диске мало места</b>. Занято ${DISK_PERCENT}%, свободно ${DISK_FREE_H}. Если место закончится, базы перестанут записывать данные. Проверьте, какой каталог растёт."
+        echo "$disk_now_ts $disk_band" > "$DISK_EMERG_FILE"
     fi
 elif [ -n "$DISK_PERCENT" ] && [ "$DISK_PERCENT" -lt $(( DISK_EMERG - 2 )) ]; then
-    rm -f "$DISK_EMERG_FILE"   # запас в 2% — чтобы не дребезжать на границе
+    [ ! -e "$DISK_EMERG_FILE" ] || unlink -- "$DISK_EMERG_FILE"
 fi
 
 # --- 2. HDD бэкапов ---
@@ -411,21 +426,23 @@ if command -v smartctl &> /dev/null; then
     SMART_STATUS=$(sudo -n smartctl -n standby -H "$SMART_DISK" 2>/dev/null | grep -i "result" | awk '{print $NF}')
     if [ -n "$SMART_STATUS" ] && [ "$SMART_STATUS" != "PASSED" ]; then
         if ! was_sent "smart_fail"; then
-            add_alert "🔴 <b>Диск ${SMART_DISK} умирает.</b> Он не прошёл собственную самопроверку — это предвестник отказа, а не сбой измерения. Планируйте замену и проверьте, что бэкапы уезжают с этого диска."
+            add_alert "🔴 <b>Диск ${SMART_DISK} сообщил об отказе.</b> Проверьте, что последняя резервная копия доступна, и запланируйте замену диска."
             mark_sent "smart_fail"
         fi
+    elif [ "$SMART_STATUS" = "PASSED" ]; then
+        clear_mark "smart_fail"
     fi
     REALLOC=$(sudo -n smartctl -n standby -A "$SMART_DISK" 2>/dev/null | grep "Reallocated_Sector" | awk '{print $NF}')
     if [ -n "$REALLOC" ] && [ "$REALLOC" -gt 0 ]; then
         if ! was_sent "smart_realloc"; then
-            add_alert "🟡 <b>Диск начал сыпаться:</b> ${REALLOC} секторов переназначено. Пока данные целы, но число обычно только растёт — следите за ним."
+            add_alert_own "🟡 <b>Диск переназначил ${REALLOC} секторов.</b> Проверьте, растёт ли это число и читается ли резервная копия."
             mark_sent "smart_realloc"
         fi
     fi
     PENDING=$(sudo -n smartctl -n standby -A "$SMART_DISK" 2>/dev/null | grep "Current_Pending" | awk '{print $NF}')
     if [ -n "$PENDING" ] && [ "$PENDING" -gt 0 ]; then
         if ! was_sent "smart_pending"; then
-            add_alert "🟡 <b>На диске подозрительные секторы:</b> ${PENDING} ждут переназначения. Часто это первый признак скорого отказа."
+            add_alert_own "🟡 <b>У диска ${PENDING} нестабильных секторов.</b> Проверьте резервную копию и запланируйте проверку диска."
             mark_sent "smart_pending"
         fi
     fi
@@ -558,21 +575,13 @@ fi
 if [ ${#SEND[@]} -gt 0 ]; then
     MSG="🖥 <b>Сервер $(html_escape "$HOSTNAME")</b>"$'\n\n'
     MSG+=$(printf '%s\n\n' "${SEND[@]}")
-    if covered_by_watchdog; then
-        MSG+=$'\n'"<i>Это то, чего сторож не видит. Об остальном он доложит сам, с разбором и кнопками.</i>"
-    fi
     MSG+=$'\n'"⏰ $(date '+%d.%m.%Y %H:%M')"
     pending_tmp=$(mktemp "$STATE_DIR/.notification.XXXXXX") || exit 1
     chmod 600 "$pending_tmp"
     printf '%s' "$MSG" > "$pending_tmp"
-    mv -f -- "$pending_tmp" "$PENDING_FILE"
-    if notify "$MSG"; then
-        rm -f -- "$PENDING_FILE"
-    else
-        echo "monitor: ни один канал не принял сообщение; повтор следующим проходом" >&2
-        exit 1
-    fi
+    mv -- "$pending_tmp" "$STATE_DIR/alert-$(date +%s%N).pending"
 fi
+deliver_pending || exit 1
 
 # Суточного обнуления состояния здесь больше нет. Оно задумывалось как уборка
 # устаревших меток, но на деле означало, что каждую ночь заново приходят ВСЕ

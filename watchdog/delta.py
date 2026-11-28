@@ -24,6 +24,9 @@ import sys
 import time
 from datetime import datetime, timezone
 
+import alert_policy
+import safe_files
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_CONF = os.path.join(BASE_DIR, "monitor.local.conf")
 STATE_DIR = os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog")
@@ -261,7 +264,7 @@ class DeltaBuilder:
         # Диск, RAM, CPU и GPU одного узла меняются независимо. Иначе
         # четыре разных предупреждения сразу ошибочно объявлялись дребезгом.
         state = self._flapping(slot or f"{kind}.{key}")
-        if state == "muted":
+        if state == "muted" and now != "crit":
             return
         if state == "started":
             self.events.append({
@@ -270,7 +273,8 @@ class DeltaBuilder:
                 "detail": f"состояние скачет ({detail}); дальнейшие смены "
                           f"на {FLAP_MUTE // 60} мин не сообщаются",
             })
-            return
+            if now != "crit":
+                return
 
         severity = "resolved" if SEVERITY_ORDER[now] < SEVERITY_ORDER.get(was, 0) else now
         event = {
@@ -419,6 +423,8 @@ class DeltaBuilder:
             return
 
         for room, value in data.items():
+            if (value or {}).get("unknown"):
+                continue
             episodes = (value or {}).get("episodes") or []
             if episodes:
                 longest = max(int(e.get("sec") or 0) for e in episodes)
@@ -547,13 +553,7 @@ def load_state():
 
 def save_state(state):
     os.makedirs(STATE_DIR, mode=0o2750, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, STATE_FILE)
-    os.chmod(STATE_FILE, 0o640)
+    safe_files.atomic_json(STATE_FILE, state)
 
 
 def compare(snapshot, state):
@@ -579,28 +579,65 @@ def compare(snapshot, state):
     builder.smart(facts)
     builder.remote(facts)
     builder.civ4(facts)
-    builder.lists(state.get("facts", {}), facts, skip)
+    builder.lists(state.get("known_facts", state.get("facts", {})), facts, skip)
     return builder.events, builder.bands, False, builder.flap
+
+
+def update(snapshot, previous, now, alerts_enabled):
+    events, bands, baseline, flap = compare(snapshot, previous)
+    previous = previous or {}
+    facts = snapshot.setdefault("facts", {})
+    known = dict(previous.get("known_facts", previous.get("facts", {})))
+    facts["coverage"] = alert_policy.coverage(facts, known)
+    for name, row in facts["coverage"].items():
+        slot = f"coverage.{name}"
+        was = previous.get("bands", {}).get(slot, "ok")
+        bands[slot] = row["band"]
+        if SEVERITY_ORDER[row["band"]] > SEVERITY_ORDER[was]:
+            events.append({"kind": "coverage", "key": row["label"],
+                           "slot": slot, "from": was, "to": row["band"],
+                           "severity": row["band"], "detail": row["detail"]})
+
+    # Keep the last good result for comparison. The screen and alert delivery
+    # continue to use the observations of this pass.
+    known.update(facts)
+    remembered_bands = dict(previous.get("bands", {}))
+    remembered_bands.update(bands)
+    outbox = list(previous.get("outbox", []))
+    stamp = datetime.fromtimestamp(now, timezone.utc)
+    last_id = previous.get("last_alert_id", "")
+    if alerts_enabled:
+        pushed, confirming, recent = alert_policy.select(events, bands, facts, previous, now)
+        if pushed:
+            prefix = stamp.strftime("%Y%m%dT%H%M%SZ")
+            old_prefix, _, suffix = last_id.partition("-")
+            last_id = f"{prefix}-{int(suffix or 0) + 1}" if prefix == old_prefix else prefix
+            outbox.append({"created_at": stamp.isoformat(timespec="seconds"),
+                           "id": last_id,
+                           "events": sorted(pushed, key=lambda e: -SEVERITY_ORDER[e["severity"]]),
+                           "snapshot": snapshot})
+    else:
+        confirming, recent = {}, {}
+    transitions = list(previous.get("recent_transitions", []))
+    if events:
+        transitions.extend(dict(event, at=stamp.isoformat(timespec="seconds")) for event in events)
+    return {
+        "updated_at": stamp.isoformat(timespec="seconds"),
+        "bands": remembered_bands, "flap": flap, "facts": facts,
+        "known_facts": known, "alert_confirmation": confirming,
+        "alert_recent": recent, "outbox": outbox, "last_alert_id": last_id,
+        "recent_transitions": transitions[-150:],
+    }, events, baseline
 
 
 def main():
     snapshot = json.load(sys.stdin)
-    state = load_state()
-    events, bands, baseline, flap = compare(snapshot, state)
-
-    save_state({
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "bands": bands,
-        "flap": flap,
-        "facts": snapshot.get("facts", {}),
-    })
-
+    state, events, baseline = update(snapshot, load_state(), time.time(),
+                                     alert_settings.load()["enabled"])
+    save_state(state)
     events.sort(key=lambda e: -SEVERITY_ORDER.get(e["severity"], 0))
-    json.dump({
-        "baseline": baseline,
-        "events": events,
-        "snapshot": snapshot,
-    }, sys.stdout, ensure_ascii=False, indent=2)
+    json.dump({"baseline": baseline, "events": events, "snapshot": snapshot},
+              sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
 
 

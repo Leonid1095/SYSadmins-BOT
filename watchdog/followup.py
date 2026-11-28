@@ -41,6 +41,8 @@ import time
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import alert_policy  # noqa: E402
+import safe_files  # noqa: E402
 import delta   # noqa: E402 — названия состояний общие с уведомлением
 import notify  # noqa: E402 — доставка и разбор события общие с первым сообщением
 
@@ -51,24 +53,17 @@ STATE_DIR = os.environ.get("WATCHDOG_STATE_DIR", "/var/lib/watchdog")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 INCIDENTS_DIR = os.path.join(STATE_DIR, "incidents")
 
-# Паузы между напоминаниями, от предыдущего напоминания (первая — от инцидента).
-# Растущая, а не постоянная: первые минуты решают, дальше владелец, скорее
-# всего, спит, и долбить его каждые десять минут бессмысленно и вредно.
-SCHEDULE = (10 * 60, 30 * 60, 60 * 60, 3 * 3600, 3 * 3600, 3 * 3600)
-
-# Инцидент, который к первому взгляду дожима уже старше всего расписания,
-# дожимать поздно: окно напоминаний прошло целиком, и начинать его задним
-# числом — это залп накопленного, ровно тот, от которого delta.py защищается
-# базовым снимком. Проверено на живых данных: к моменту включения на диске
-# лежали два крита с прошлой ночи, и без этого правила владелец получил бы по
-# шесть напоминаний о том, что и так знает.
-STALE_AFTER = sum(SCHEDULE)
+# One reminder after a sustained critical incident. An old alert is never
+# reactivated when the bot restarts or the channel comes back.
+SCHEDULE = (30 * 60,)
+STALE_AFTER = 4 * 3600
+EDIT_AFTER = 24 * 3600
 
 # Единицы измерения по имени поля — чтобы «94» превращалось в «94%», а не в
 # голое число рядом со словом «было».
 UNITS = {
     "pct": "%", "used_pct": "%", "swap_pct": "%", "load_per_core_pct": "%",
-    "cpu_c": "°C", "disk_pct": "%", "mem_pct": "%", "cpu_pct": "%",
+    "cpu_c": "°C", "disk_pct": "%", "mem_pct": "%", "cpu_pct": "%", "util_pct": "%",
 }
 
 
@@ -101,6 +96,16 @@ def value_at(slot, facts):
         return entry.get("http"), "http"
     if head == "smart":
         return (facts.get("smart") or {}).get(rest), "smart"
+    if head == "coverage":
+        row = (facts.get("coverage") or {}).get(rest) or {}
+        return row.get("detail"), "coverage"
+    if head == "civ4":
+        row = (facts.get("civ4") or {}).get(rest) or {}
+        episodes = row.get("episodes") or []
+        if episodes:
+            seconds = max(int(episode.get("sec") or 0) for episode in episodes)
+            return f"рассинхрон до {seconds // 60} мин", "civ4"
+        return "рассинхрона нет", "civ4"
     if head == "remote":
         name, _, field = rest.rpartition(".")
         entry = (facts.get("remote") or {}).get(name) or {}
@@ -132,26 +137,10 @@ def _fmt(field, value):
 # --- Состояние объекта прямо сейчас -----------------------------------------
 
 def still_broken(event, bands, facts):
-    """Объект из события всё ещё не в порядке?
-
-    Полосы и факты берутся из снимка сторожа — того же, по которому делался
-    вывод о поломке. Спрашивать систему заново здесь нельзя: получилось бы два
-    источника правды, расходящихся в момент, когда это важнее всего.
-    """
+    """Missing observations leave the incident open."""
     if event.get("severity") == "resolved":
         return False
-
-    list_field = event.get("list_field")
-    if list_field:
-        section = (facts.get(event.get("kind")) or {}).get(list_field) or []
-        return event.get("key") in section
-
-    slot = event.get("slot")
-    if not slot:
-        # Событие старого образца, без адреса. Считаем незакрытым: молчание
-        # опаснее лишнего напоминания.
-        return True
-    return bands.get(slot, "ok") != "ok"
+    return alert_policy.band_at(event, bands, facts) != "ok"
 
 
 def movement(event, then_facts, now_facts):
@@ -194,11 +183,7 @@ def _read_json(path, default=None):
 
 
 def _write_json(path, data, mode=0o640):
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    os.chmod(path, mode)
+    safe_files.atomic_json(path, data, mode)
 
 
 def acknowledged(incident_dir):
@@ -244,38 +229,36 @@ def humanize(seconds):
 # --- Сообщения ---------------------------------------------------------------
 
 def render_reminder(result, moves, elapsed, is_last):
-    verdict = result["verdict"]
-    esc = notify.esc
-    lines = [
-        f"🔴 <b>Без ответа {humanize(elapsed)}</b>",
-        "",
-        f"<b>{esc(verdict['headline'])}</b>",
-        "",
-        "<i>Что с тех пор:</i>",
-    ]
-    # «Что с тех пор» — это перечень изменений, по которому ничего не
-    # решается: решение уже на кнопках исходного сообщения. Поэтому список
-    # свёрнут, а наверху остаётся то, ради чего напоминание и нужно.
-    lines.append("<tg-spoiler>")
-    lines += [f"• {esc(m)}" for m in moves[:8]]
-    lines.append("</tg-spoiler>")
-    if is_last:
-        lines += ["", "<i>Это последнее напоминание — дальше молчу.</i>"]
-    else:
-        lines += ["", "<i>Ответьте на это сообщение, чтобы спросить подробнее.</i>"]
-    lines.append(f"<code>{esc(result['incident'])}</code>")
+    lines = [f"🔴 <b>Проблема остаётся {humanize(elapsed)}</b>", ""]
+    lines.extend(f"• {notify.esc(move)}" for move in moves[:5])
+    lines += ["", "<i>Ответьте на сообщение, если нужен разбор.</i>",
+              f"<code>{notify.esc(result['incident'])}</code>"]
     return "\n".join(lines)
 
 
-def render_closed(result, elapsed):
-    esc = notify.esc
-    return (
-        f"🟢 <b>Закрылось само</b>\n\n"
-        f"{esc(result['verdict']['headline'])}\n\n"
-        f"Прошло {humanize(elapsed)}, объект вернулся в норму без вмешательства. "
-        f"Напоминать больше не буду.\n"
-        f"<code>{esc(result['incident'])}</code>"
-    )
+def edit_status(token, owner, message_id, result, bands, facts, recovered):
+    title = "Устранено" if recovered else "Стало лучше. Предупреждение ещё действует"
+    mark = "🟢" if recovered else "🟡"
+    lines = [f"{mark} <b>{title}</b>", ""]
+    for event in result["events"][:5]:
+        subject = notify.esc(notify.subject_of(event))
+        if recovered:
+            lines.append(f"• {subject}")
+        else:
+            band = alert_policy.band_at(event, bands, facts)
+            if band == "warn":
+                lines.append(f"• {notify.esc(movement(event, {}, facts))}")
+    lines.extend(["", f"<code>{notify.esc(result['incident'])}</code>"])
+    response = notify.api_call(token, "editMessageText", {
+        "chat_id": owner, "message_id": message_id, "text": "\n".join(lines),
+        "parse_mode": "HTML", "reply_markup": {"inline_keyboard": []},
+    })
+    if response.get("ok"):
+        return True
+    description = str(response.get("description", "")).lower()
+    return any(text in description for text in (
+        "message is not modified", "message to edit not found", "message can't be edited",
+    ))
 
 
 def send(token, owner, text, reply_to=None, keyboard=None):
@@ -306,71 +289,80 @@ def due(track, created_ts, now):
     return True, sent + 1 == len(SCHEDULE)
 
 
-def process(incident_dir, bands, facts, now, token, owner):
-    """Один инцидент. Возвращает, что с ним сделали, — для журнала и тестов."""
+def process(incident_dir, bands, facts, now, token, owner, reminded=None):
     result = _read_json(os.path.join(incident_dir, "verdict.json"))
     if not isinstance(result, dict) or "verdict" not in result:
         return "нет вердикта"
 
-    track = _read_json(os.path.join(incident_dir, "followup.json"), {}) or {}
-    if track.get("state") in ("acknowledged", "closed", "exhausted", "stale"):
+    path = os.path.join(incident_dir, "followup.json")
+    track = _read_json(path, {}) or {}
+    if track.get("state") in ("closed", "stale"):
         return track["state"]
 
-    # Дожимаем только крит. Warn и info живут одним сообщением: напоминать о
-    # них значит вернуть тот самый спам, от которого только что уходили.
-    if result["verdict"].get("severity") != "crit":
-        return "не крит"
-
-    events = result.get("events") or []
-    created = _created_ts(result, incident_dir)
-    elapsed = now - created
-    path = os.path.join(incident_dir, "followup.json")
-
-    if acknowledged(incident_dir):
-        track.update({"state": "acknowledged", "at": now})
-        _write_json(path, track)
-        return "acknowledged"
-
-    if track.get("sent", 0) == 0 and elapsed > STALE_AFTER:
-        track.update({"state": "stale", "at": now})
+    observed = (result.get("events") or []) + (result.get("awaiting_data") or [])
+    events = [event for event in observed
+              if event.get("severity") in ("crit", "warn")]
+    if not events:
+        return "нет событий"
+    elapsed = now - _created_ts(result, incident_dir)
+    receipt = _read_json(os.path.join(incident_dir, "message.json"), {}) or {}
+    original = receipt.get("message_id")
+    if elapsed > EDIT_AFTER:
+        track.update(state="stale", at=now)
         _write_json(path, track)
         return "просрочен"
 
-    if not any(still_broken(e, bands, facts) for e in events):
-        track.update({"state": "closed", "at": now})
+    current = [alert_policy.band_at(event, bands, facts) for event in events]
+    if all(band == "ok" for band in current):
+        if original and not edit_status(token, owner, original, result, bands, facts, recovered=True):
+            return "не доставлено"
+        track.update(state="closed", at=now)
         _write_json(path, track)
-        # Молча — если ещё ни разу не напоминали. Владелец и так получит
-        # отдельное сообщение «всё вернулось в норму» от обычного разбора,
-        # а два сообщения об одном и том же — снова спам.
-        if track.get("sent", 0):
-            send(token, owner, render_closed(result, elapsed),
-                 reply_to=track.get("reply_to"))
         return "closed"
 
-    ready, is_last = due(track, created, now)
-    if not ready:
+    was_critical = any(event.get("severity") == "crit" for event in events)
+    if not was_critical:
+        return "не крит"
+    if None in current and "crit" not in current:
+        return "нет данных"
+    if "crit" not in current:
+        if original and track.get("displayed_band") != "warn":
+            if not edit_status(token, owner, original, result, bands, facts, recovered=False):
+                return "не доставлено"
+            track["displayed_band"] = "warn"
+            _write_json(path, track)
+        return "предупреждение"
+    if track.get("state") == "acknowledged":
+        return "acknowledged"
+    if acknowledged(incident_dir):
+        track.update(state="acknowledged", at=now)
+        _write_json(path, track)
+        return "acknowledged"
+    if track.get("sent", 0) >= len(SCHEDULE):
+        return "exhausted"
+    if elapsed > STALE_AFTER:
+        return "окно напоминаний прошло"
+    since = max(receipt.get("sent_at", 0), _created_ts(result, incident_dir))
+    if not original or not due(track, since, now)[0]:
         return "ждём"
 
-    # Снимок на момент инцидента лежит рядом — его положил туда аналитик,
-    # чтобы модель могла в него смотреть. Он же годится, чтобы показать,
-    # насколько с тех пор сдвинулось.
+    active = [event for event, band in zip(events, current) if band == "crit"]
+    keys = {alert_policy.target_id(event) for event in active}
+    if reminded is not None and keys <= reminded:
+        track.update(state="exhausted", sent=1, at=now)
+        _write_json(path, track)
+        return "exhausted"
     then = _read_json(os.path.join(incident_dir, "facts.json"), {}) or {}
     then_facts = then.get("facts") if isinstance(then.get("facts"), dict) else then
-    moves = [movement(e, then_facts, facts) for e in events]
-    if not moves:
-        moves = ["подробностей нет"]
-
-    reply_to = track.get("reply_to") or (
-        _read_json(os.path.join(incident_dir, "message.json"), {}) or {}).get("message_id")
-    message_id = send(token, owner, render_reminder(result, moves, elapsed, is_last),
-                      reply_to=reply_to, keyboard=notify.keyboard(result))
+    moves = [movement(event, then_facts, facts) for event in active]
+    message_id = send(token, owner, render_reminder(result, moves, elapsed, True),
+                      reply_to=original, keyboard=notify.keyboard(result))
     if message_id is None:
         return "не доставлено"
 
-    track["sent"] = track.get("sent", 0) + 1
-    track["last_at"] = now
-    track["reply_to"] = reply_to or message_id
-    track["state"] = "exhausted" if is_last else "new"
+    if reminded is not None:
+        reminded.update(keys)
+    track.update(sent=1, last_at=now, reply_to=original, state="exhausted")
     _write_json(path, track)
     return "напомнили"
 
@@ -392,17 +384,18 @@ def main():
 
     now = time.time()
     try:
-        names = sorted(os.listdir(INCIDENTS_DIR))
+        names = sorted(os.listdir(INCIDENTS_DIR), reverse=True)
     except OSError:
         return 0
 
     done = {}
+    reminded = set()
     for name in names:
         path = os.path.join(INCIDENTS_DIR, name)
         if not os.path.isdir(path):
             continue
         try:
-            done[name] = process(path, bands, facts, now, token, owner)
+            done[name] = process(path, bands, facts, now, token, owner, reminded)
         except Exception as exc:   # один битый инцидент не должен глушить остальные
             print(f"followup: {name}: {type(exc).__name__}: {exc}", file=sys.stderr)
             done[name] = "сбой"

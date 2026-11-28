@@ -153,6 +153,49 @@ def new_incident_dir():
     return path
 
 
+def prepare_notice(entry):
+    """Store an immediately usable incident, even with every provider offline."""
+    incident_id = entry["id"]
+    path = os.path.join(INCIDENTS_DIR, incident_id)
+    os.makedirs(path, mode=0o2750, exist_ok=True)
+    os.chmod(path, 0o2750)
+    choice_path = os.path.join(path, "choices.jsonl")
+    try:
+        fd = os.open(choice_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o660)
+    except FileExistsError:
+        pass
+    else:
+        try:
+            os.fchmod(fd, 0o660)
+        finally:
+            os.close(fd)
+
+    events = entry["events"]
+    result = {
+        "analysed": True,
+        "incident": incident_id,
+        "incident_dir": path,
+        "created_at": entry["created_at"],
+        "events": events,
+        "verdict": notice_verdict(events),
+        "meta": {"fact_only": True},
+    }
+    safe_files.atomic_json(os.path.join(path, "events.json"), events)
+    safe_files.atomic_json(os.path.join(path, "facts.json"), entry["snapshot"])
+    safe_files.atomic_json(os.path.join(path, "verdict.json"), result)
+    return result
+
+
+def notice_verdict(events):
+    severity = "crit" if any(event["to"] == "crit" for event in events) else "warn"
+    return {
+        "severity": severity,
+        "headline": "Требует внимания" if severity == "crit" else "Предупреждение",
+        "options": [{"action": "nothing", "target": None,
+                     "label": "Понятно", "why": "Отметить прочитанным."}],
+    }
+
+
 def prune_incidents():
     """Каталоги инцидентов не должны копиться вечно."""
     cutoff = time.time() - KEEP_INCIDENTS_DAYS * 86400
@@ -209,21 +252,19 @@ def sanitize(verdict, events):
     быть не должно, или забыть про `nothing`. Чиним молча: это не повод терять
     разбор целиком, но и доверять форме ответа на слово нельзя.
     """
-    severity = verdict.get("severity")
-    if severity not in ("crit", "warn", "info"):
-        worst = {e.get("severity") for e in events}
-        severity = "crit" if "crit" in worst else "warn" if "warn" in worst else "info"
-
+    worst = {e.get("severity") for e in events}
+    severity = "crit" if "crit" in worst else "warn" if "warn" in worst else "info"
+    raw_options = verdict.get("options")
     options, seen = [], set()
-    for raw in verdict.get("options") or []:
+    for raw in raw_options if isinstance(raw_options, list) else []:
         if not isinstance(raw, dict):
             continue
         action = raw.get("action")
-        spec = catalog.ACTIONS.get(action)
+        spec = catalog.ACTIONS.get(action) if isinstance(action, str) else None
         if spec is None:
             continue  # не из каталога — молча выбрасываем
         target = raw.get("target") if spec["target"] else None
-        if spec["target"] and not target:
+        if spec["target"] and (not isinstance(target, str) or not target):
             continue  # действию нужна цель, а её не назвали
         if (action, target) in seen:
             continue

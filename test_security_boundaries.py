@@ -410,6 +410,7 @@ class RuntimeAndInstallBoundary(unittest.TestCase):
             text = (ROOT/'monitor.sh').read_text()
             start = text.index('# Значения для curl config')
             code = text[start:text.index('# --- Разделение ролей со сторожем',start)]
+            code += "\ndeliver_pending"
             env = dict(os.environ, PATH=tmp+':'+os.environ['PATH'], FAIL_FLAG=str(flag),
                        STATE_DIR=tmp, BOT_TOKEN='fake', OWNER_ID='1', NTFY_URL='',
                        WEBHOOK_URL='', ALERT_EMAIL='')

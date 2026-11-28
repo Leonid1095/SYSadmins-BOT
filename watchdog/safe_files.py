@@ -32,6 +32,11 @@ def atomic_json(path, data, mode=0o640):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)
+        directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         try:
             os.unlink(tmp)

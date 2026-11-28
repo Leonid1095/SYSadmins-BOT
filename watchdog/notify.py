@@ -11,10 +11,12 @@ root-хелпер, который заново всё проверит. Поэт
 процессу сам файл.
 """
 
+from datetime import datetime, timezone
 import html
 import re
 import time
 import safe_files
+import alert_policy
 from ai import scrub
 import json
 import os
@@ -36,7 +38,8 @@ KIND_NAME = {
     "http": "Сайт", "cert": "Сертификат", "smart": "Здоровье диска",
     "remote": "Удалённый сервер",
     "plgamesbot": "Канал", "plgamesbot_public": "Витрина",
-    "civ4": "Рассинхрон в игре",
+    "civ4": "Civilization",
+    "coverage": "Мониторинг",
 }
 
 # Для этих видов ключ совпадает с названием и повторять его незачем: строка
@@ -45,7 +48,7 @@ KIND_IS_THE_KEY = {"memory", "cpu", "temperature"}
 
 # А здесь наоборот: имя объекта владелец придумал сам, и оно говорит больше
 # любого нашего слова. «Удалённый сервер Второй сервер» — не название, а склейка.
-KEY_IS_ENOUGH = {"remote"}
+KEY_IS_ENOUGH = {"remote", "coverage"}
 
 # У сайтов и сертификатов ключ — полный URL. Схема и хвостовой слэш в строке
 # уведомления не несут ничего: домен и так узнаётся.
@@ -66,6 +69,8 @@ def subject_of(event):
         return kind
     if kind_id in ("http", "cert"):
         return f"{kind} {short_target(key)}"
+    if kind_id == "civ4" and re.fullmatch(r"game\d*", key):
+        return f"{kind}, комната {key.removeprefix('game') or '1'}"
     return f"{kind} {KEY_NAME.get(key, key)}"
 
 # Внутренние имена целей, у которых есть человеческое название.
@@ -137,6 +142,44 @@ def api_call(token, method, payload):
         return {"ok": False, "description": scrub(f"{type(exc).__name__}: {exc}")}
 
 
+NEXT_STEP = {
+    "disk": "Посмотрите, какой раздел заполняется и что занимает больше всего места.",
+    "cpu": "Проверьте текущую нагрузку и процессы, которые занимают процессор.",
+    "memory": "Посмотрите, какие процессы расходуют больше всего памяти.",
+    "temperature": "Проверьте охлаждение и процессы, которые нагружают сервер.",
+    "systemd": "Откройте журнал указанной службы и проверьте первую ошибку.",
+    "docker": "Откройте журнал контейнера и проверьте, почему он остановился или перезапускается.",
+    "http": "Откройте сайт и проверьте, отвечает ли приложение за ним.",
+    "cert": "Проверьте, когда запланировано автоматическое продление сертификата.",
+    "smart": "Проверьте резервную копию и запланируйте диагностику диска.",
+    "remote": "Посмотрите метрики и журнал агента на указанном сервере.",
+    "coverage": "Проверьте связь с источником данных. Состояние наблюдаемых объектов пока неизвестно.",
+    "civ4": "Если игроки ещё в комнате, попросите затронутых игроков переподключиться.",
+    "plgamesbot": "Проверьте, отвечает ли бот в чате канала.",
+    "plgamesbot_public": "Проверьте, какие каналы сейчас видны в публичном списке.",
+}
+
+
+def plain_notice(result):
+    events = result["events"]
+    severity = result["verdict"]["severity"]
+    lines = [f"{SEVERITY_MARK.get(severity, '⚪️')} <b>{esc(result['verdict']['headline'])}</b>", ""]
+    for event in events[:5]:
+        lines.append(f"• <b>{esc(subject_of(event))}</b> — {esc(event['detail'])}")
+    if result.get("awaiting_data"):
+        names = ", ".join(esc(subject_of(event)) for event in result["awaiting_data"][:3])
+        lines.append(f"• Пока нет свежих данных: {names}.")
+    if len(events) > 5:
+        lines.append(f"• Ещё {len(events) - 5} событий в этом инциденте.")
+    kinds = list(dict.fromkeys(event["kind"] for event in events))
+    steps = [NEXT_STEP[kind] for kind in kinds if kind in NEXT_STEP]
+    if steps:
+        lines += ["", "<b>Что проверить</b>", *[esc(step) for step in steps[:3]]]
+    lines += ["", "<i>Ответьте на сообщение, если нужен разбор.</i>",
+              f"<code>{esc(result['incident'])}</code>"]
+    return "\n".join(lines)
+
+
 def render(result):
     """Собирает текст уведомления. HTML, а не MarkdownV2: экранировать надо
     ровно три символа, и содержимое логов не превратит сообщение в кашу.
@@ -147,6 +190,8 @@ def render(result):
     только название, а «почему» живёт в вердикте — значит, без блока в тексте
     владелец видит четыре названия без объяснений.
     """
+    if result.get("meta", {}).get("fact_only"):
+        return plain_notice(result)
     verdict = result["verdict"]
     mark = SEVERITY_MARK.get(verdict["severity"], "⚪️")
     options = verdict.get("options") or []
@@ -235,25 +280,75 @@ def main():
             return 1
         safe_files.atomic_json(os.path.join(PENDING_DIR, name + ".json"), result)
 
+    return deliver()
+
+
+def drain():
+    """Transfer the durable state outbox before attempting Telegram."""
+    import analyst
+    import delta
+
+    if not alert_settings.load()["enabled"]:
+        return 0
+    state = delta.load_state()
+    if not state:
+        return 1
+    entries = state.get("outbox") or []
+    for entry in entries:
+        name = entry["id"]
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?", name):
+            raise ValueError("Некорректный ID события в очереди")
+        os.makedirs(PENDING_DIR, mode=0o750, exist_ok=True)
+        path = os.path.join(PENDING_DIR, name + ".json")
+        if not os.path.exists(path):
+            result = analyst.prepare_notice(entry)
+            safe_files.atomic_json(path, result)
+    if entries:
+        state["outbox"] = []
+        delta.save_state(state)
+    analyst.prune_incidents()
+    return deliver(state)
+
+
+def deliver(state=None):
     token = os.environ.get("TELEGRAM_TOKEN", "")
     owner = os.environ.get("OWNER_ID", "")
     if not token or not owner:
         print("notify: TELEGRAM_TOKEN или OWNER_ID не заданы", file=sys.stderr)
         return 1
     try:
-        names = sorted(os.listdir(PENDING_DIR))
+        names = sorted(name for name in os.listdir(PENDING_DIR) if name.endswith(".json"))
     except FileNotFoundError:
         return 0
     status = 0
-    for name in names[:5]:
+    attempts = 0
+    for name in names:
+        if attempts >= 3:
+            break
         path = os.path.join(PENDING_DIR, name)
-        if not name.endswith(".json"):
-            continue
         try:
+            pending = safe_files.read_json(path, limit=2_000_000)
             if time.time() - os.stat(path, follow_symlinks=False).st_mtime > PENDING_KEEP_SECONDS:
                 os.unlink(path)
                 continue
-            pending = safe_files.read_json(path, limit=2_000_000)
+            incident_dir = pending.get("incident_dir")
+            if incident_dir and os.path.isfile(os.path.join(incident_dir, "message.json")):
+                os.unlink(path)
+                continue
+            if state is not None:
+                pending = current_notice(pending, state)
+                if pending is None:
+                    os.unlink(path)
+                    continue
+                if not pending:
+                    continue
+                # The original incident stays available even if some events
+                # have already recovered by the time Telegram comes back.
+                meta = pending.get("meta", {})
+                if meta.get("fact_only"):
+                    safe_files.atomic_json(os.path.join(pending["incident_dir"], "verdict.json"),
+                                           pending)
+            attempts += 1
             response = api_call(token, "sendMessage", {
                 "chat_id": owner,
                 "text": _message_text(pending),
@@ -265,6 +360,8 @@ def main():
                 print(f"notify: не доставлено — {scrub(str(response.get('description')))}",
                       file=sys.stderr)
                 status = 1
+                if response.get("error_code") == 429:
+                    break
                 continue
             message_id = response["result"]["message_id"]
             remember(pending.get("incident_dir"), message_id)
@@ -277,19 +374,60 @@ def main():
     return status
 
 
+def current_notice(pending, state):
+    """Remove recovered observations, hold unknown ones for the next pass."""
+    from analyst import notice_verdict
+    from delta import describe, describe_list
+    from followup import value_at
+
+    if not pending.get("events"):
+        return None
+    facts, bands = state["facts"], state["bands"]
+    valid, unknown = [], []
+    for event in pending["events"]:
+        band = alert_policy.band_at(event, bands, facts)
+        if band is None:
+            if event.get("severity") in ("crit", "warn"):
+                unknown.append(event)
+        elif band != "ok" and event.get("severity") in ("crit", "warn"):
+            detail = event["detail"]
+            field = event.get("list_field")
+            if event["kind"] == "docker" and band != event["to"]:
+                section = facts["docker"]
+                field = next((kind for kind in ("unhealthy", "restarting", "stopped")
+                              if event["key"] in (section.get(kind) or [])), field)
+                detail = describe_list(field, recovered=False)
+            if event.get("slot"):
+                value, metric = value_at(event["slot"], facts)
+                if metric == "coverage" and value:
+                    detail = value
+                elif metric == "http":
+                    detail = f"Сайт ответил ошибкой HTTP {value}." if value else "Сайт не ответил."
+                elif metric in ("pct", "used_pct", "util_pct", "load_per_core_pct",
+                                "disk_pct", "mem_pct", "cpu_pct", "cpu_c", "gpu_temp") and value is not None:
+                    detail = describe(metric, event["key"], value)
+            valid.append(dict(event, to=band, severity=band, detail=detail, list_field=field))
+    if not valid:
+        return {} if unknown else None
+
+    created = datetime.fromisoformat(pending["created_at"])
+    age = (datetime.now(timezone.utc) - created).total_seconds()
+    if age > 60 * 60 and all(event["to"] == "warn" for event in valid):
+        return None
+    # Legacy pending messages contain conclusions tied to the old snapshot.
+    return dict(pending, events=valid, awaiting_data=unknown, verdict=notice_verdict(valid),
+                meta={"fact_only": True})
+
+
 def remember(incident_dir, message_id):
-    """Кладёт номер сообщения рядом с вердиктом. Не вышло — не беда:
-    напоминание уйдёт отдельным сообщением, а не пропадёт."""
     if not incident_dir:
         return
     path = os.path.join(incident_dir, "message.json")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"message_id": message_id}, f)
-        os.chmod(path, 0o640)
-    except OSError as exc:
-        print(f"notify: номер сообщения не сохранён — {exc}", file=sys.stderr)
+    safe_files.atomic_json(path, {
+        "message_id": message_id,
+        "sent_at": datetime.now(timezone.utc).timestamp(),
+    })
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(drain() if sys.argv[1:] == ["--drain"] else main())

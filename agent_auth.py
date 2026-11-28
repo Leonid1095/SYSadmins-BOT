@@ -146,7 +146,7 @@ def status_url(ip):
         address = ipaddress.IPv4Address(ip)
     except (ipaddress.AddressValueError, TypeError) as exc:
         raise ValueError("Некорректный адрес агента") from exc
-    if not address.is_global:
+    if not address.is_global or address.is_multicast or address.is_reserved:
         raise ValueError("Агент должен иметь публичный IPv4")
     return f"http://{address}:5000/status"
 

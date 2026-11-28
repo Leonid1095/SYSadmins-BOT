@@ -98,10 +98,11 @@ def age_text(snapshot):
         return "только что"
     minutes = int(seconds // 60)
     if minutes < 60:
-        return f"{minutes} мин назад"
+        qualifier = " · данные устарели" if minutes >= 15 else ""
+        return f"{minutes} мин назад{qualifier}"
     hours = minutes // 60
     if hours < 24:
-        return f"{hours} ч назад"
+        return f"{hours} ч назад · данные устарели"
     return f"{hours // 24} сут назад — сторож, похоже, не работает"
 
 
@@ -252,7 +253,9 @@ def render_overview(snapshot):
 
     total, broken = counts["docker"]
     mark = MARK["ok"] if not broken else MARK["warn"]
-    if total:
+    if "docker" not in snapshot.get("facts", {}):
+        lines.append(f"{MARK['unknown']} <b>Контейнеры</b> — нет свежих данных")
+    elif total:
         lines.append(f"{mark} <b>Контейнеры</b> — работают {total - broken} из {total}"
                      + (f", проблемных {broken}" if broken else ""))
     else:
@@ -261,18 +264,27 @@ def render_overview(snapshot):
 
     _, failed = counts["systemd"]
     mark = MARK["ok"] if not failed else MARK["crit"]
-    lines.append(f"{mark} <b>Службы</b> — "
-                 + (f"упало {failed}" if failed else "упавших нет"))
+    if "systemd" not in snapshot.get("facts", {}):
+        lines.append(f"{MARK['unknown']} <b>Службы</b> — нет свежих данных")
+    else:
+        lines.append(f"{mark} <b>Службы</b> — "
+                     + (f"упало {failed}" if failed else "упавших нет"))
 
     total, bad = counts["sites"]
     mark = MARK["ok"] if not bad else MARK["crit"]
-    lines.append(f"{mark} <b>Сайты</b> — отвечают {total - bad} из {total}"
-                 + (f", молчат {bad}" if bad else ""))
+    if total:
+        lines.append(f"{mark} <b>Сайты</b> — отвечают {total - bad} из {total}"
+                     + (f", молчат {bad}" if bad else ""))
+    else:
+        lines.append(f"{MARK['unknown']} <b>Сайты</b> — нет наблюдений")
 
     total, bad = counts["certs"]
     mark = MARK["ok"] if not bad else MARK["warn"]
-    lines.append(f"{mark} <b>Сертификаты</b> — под наблюдением {total}"
-                 + (f", истекают скоро {bad}" if bad else ", все свежие"))
+    if total:
+        lines.append(f"{mark} <b>Сертификаты</b> — под наблюдением {total}"
+                     + (f", истекают скоро {bad}" if bad else ", все свежие"))
+    else:
+        lines.append(f"{MARK['unknown']} <b>Сертификаты</b> — нет свежих данных")
 
     security = snapshot.get("facts", {}).get("security") or {}
     if security:

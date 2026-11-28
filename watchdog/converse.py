@@ -52,13 +52,14 @@ import asyncio
 import json
 import fcntl
 import os
+import sys
 import re
 import time
 from datetime import datetime, timezone
 
 import sandbox
 import safe_files
-from ai import run as ai_run
+from ai import run as ai_run, scrub
 
 MAX_TURNS = int(os.environ.get("WATCHDOG_ASK_TURNS", "8"))
 
@@ -336,6 +337,8 @@ def serve():
         return 0
 
     for name in names:
+        if answered >= 2:
+            break
         if not name.endswith(".request"):
             continue
         token = name[:-len(".request")]
@@ -352,24 +355,38 @@ def serve():
                 payload = {}
         except (OSError, ValueError):
             payload = {}
-        try:
-            os.unlink(request)
-        except OSError:
-            # Never run an unconsumed request on every activation.
+        path = os.path.join(ASK_DIR, f"{token}.response")
+        if os.path.isfile(path) and not os.path.islink(path):
+            try:
+                os.unlink(request)
+            except OSError:
+                pass
             continue
 
         try:
+            submitted = datetime.fromisoformat(payload.get("at", ""))
+            if (datetime.now(timezone.utc) - submitted).total_seconds() > RESPONSE_KEEP_SECONDS:
+                raise AskError("Вопрос устарел. Ответьте на сообщение ещё раз, если нужен разбор.")
+        except (ValueError, TypeError):
+            pass
+        except AskError as exc:
+            payload = {"expired": str(exc)}
+
+        try:
+            if payload.get("expired"):
+                raise AskError(payload["expired"])
             incident_dir = _incident_dir(payload.get("incident"))
             result = {"answer": ask(incident_dir, payload.get("question"))}
         except AskError as exc:
             result = {"error": str(exc)}
-        except Exception as exc:     # noqa: BLE001 — служба не должна падать целиком
-            result = {"error": f"Сбой при разборе вопроса: {type(exc).__name__}: {exc}"}
+        except Exception as exc:
+            result = {"error": f"Сбой при разборе вопроса: {type(exc).__name__}: {scrub(str(exc))}"}
 
         try:
-            path = os.path.join(ASK_DIR, f"{token}.response")
             safe_files.atomic_json(path, result, mode=0o640)
-        except OSError:
-            pass
+            os.unlink(request)
+        except OSError as exc:
+            print(f"watchdog-ask: ошибка записи результата: {type(exc).__name__}", file=sys.stderr)
         answered += 1
+
     return answered

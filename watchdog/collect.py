@@ -54,6 +54,7 @@ PLGAMESBOT_API = "http://127.0.0.1:8001"
 # каждой `gameN/log/net.json` — кто в комнате и у кого идёт рассинхрон.
 # Сторожу достаточно этого файла: разбирать журнал движка заново не нужно.
 CIV4_ROOMS_DIR = "/home/plg/Civilization/server-deploy/docker"
+CIV4_MAX_SAMPLE_AGE = 10 * 60
 #: Сторож ходит раз в пять минут, поэтому его порог «нет сигнала» грубее
 #: продуктового (90 с): иначе снимок, попавший на перезапуск служб, объявил бы
 #: молчащими сразу всех.
@@ -80,7 +81,7 @@ sys.path.insert(0, BASE_DIR)
 import agent_auth  # noqa: E402 — подпись запросов к агентам
 
 
-def _run_priv(cmd, timeout=CMD_TIMEOUT):
+def _run_priv(cmd, timeout=CMD_TIMEOUT, smart=False):
     """Как _run, но для трёх команд, которым нужен root.
 
     Сборщик работает под plg — тем же пользователем, что и аналитик, потому что
@@ -90,7 +91,23 @@ def _run_priv(cmd, timeout=CMD_TIMEOUT):
     """
     if os.geteuid() != 0:
         cmd = ["sudo", "-n", *cmd]
+    if smart:
+        return _smart_result(cmd, timeout)
     return _run(cmd, timeout)
+
+
+def _smart_result(cmd, timeout):
+    try:
+        process = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if process.returncode < 0:
+        return None
+    if process.returncode & 0b1000:
+        return "SMART Health Status: FAILED!"
+    if process.returncode & 0b111:
+        return None
+    return process.stdout
 
 
 def _run(cmd, timeout=CMD_TIMEOUT):
@@ -230,6 +247,7 @@ class Collector:
         stopped, unhealthy, restarting, completed_jobs = [], [], [], []
         jobs = []
         vault_present = False
+        running_rooms = []
         total = 0
         for line in out.splitlines():
             parts = line.split("\t")
@@ -242,13 +260,18 @@ class Collector:
                 continue  # docker compose run для tar. Отказ отслеживает unit бэкапа.
             total += 1
             vault_present |= name in VAULT_BACKUP_WRITERS
+            if state == "running" and re.fullmatch(r"civ4col-pitboss\d*", name):
+                running_rooms.append(name.replace("civ4col-pitboss", "game", 1))
             if state == "running" and "unhealthy" in status.lower():
                 unhealthy.append(name)
             elif state == "restarting":
                 restarting.append(name)
             elif state != "running":
                 stopped.append(name)
-                if state == "exited" and service in ("migrate", "minio-init"):
+                is_job = service in ("migrate", "minio-init") or (
+                    len(parts) == 6 and parts[5].lower() == "true"
+                )
+                if state == "exited" and is_job:
                     jobs.append(name)
         # 06.11.2026: успешный одноразовый job не является упавшим сервисом.
         # Ошибку inspect, ненулевой exit и OOM по-прежнему считаем тревогой.
@@ -274,6 +297,7 @@ class Collector:
             "unhealthy": sorted(unhealthy),
             "restarting": sorted(restarting),
             "completed_jobs": sorted(completed_jobs),
+            "running_rooms": sorted(running_rooms),
         }
         if vault_present:
             active = _run(["systemctl", "show", "--property=ActiveState", "--value", VAULT_BACKUP_UNIT])
@@ -296,7 +320,7 @@ class Collector:
             dev = f"/dev/{parts[0]}"
             if not re.fullmatch(r"/dev/[a-z0-9]{1,16}", dev):
                 continue  # имя уходит в привилегированный вызов — форму проверяем заранее
-            out = _run_priv(["/usr/sbin/smartctl", "-H", dev], timeout=CMD_TIMEOUT)
+            out = _run_priv(["/usr/sbin/smartctl", "-H", dev], timeout=CMD_TIMEOUT, smart=True)
             if out is None:
                 continue
             match = re.search(r"(?:overall-health self-assessment test result|SMART Health Status):\s*(\S+)", out)
@@ -685,7 +709,7 @@ class Collector:
         # те, кого продукт считает идущими в эфире.
         return {"advertised_silent": sorted(shown & silent), "unreachable": []}
 
-    def civ4(self):
+    def civ4(self, running=None):
         """Рассинхрон в комнатах Civilization.
 
         Агент комнат (`room-agent.py`) читает сетевой журнал движка и пишет
@@ -703,13 +727,20 @@ class Collector:
         for entry in entries:
             if not re.fullmatch(r"game\d*", entry):
                 continue
+            if running is not None and entry not in running:
+                continue
             path = os.path.join(CIV4_ROOMS_DIR, entry, "log", "net.json")
             try:
                 with open(path, encoding="utf-8") as f:
+                    age = time.time() - os.fstat(f.fileno()).st_mtime
+                    if age > CIV4_MAX_SAMPLE_AGE:
+                        raise ValueError("Устарела отметка агента комнаты")
                     data = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
+                if not isinstance(data, dict):
+                    raise ValueError("Неверный формат отметки")
+            except (OSError, ValueError):
+                if running is not None:
+                    out[entry] = {"unknown": True}
                 continue
             people = {}
             for person in data.get("people") or []:
@@ -752,7 +783,9 @@ def collect():
     c.detect("remote", c.remote)
     c.detect("plgamesbot", c.plgamesbot)
     c.detect("plgamesbot_public", c.plgamesbot_public)
-    c.detect("civ4", c.civ4)
+    docker = c.facts.get("docker")
+    if docker is not None:
+        c.detect("civ4", lambda: c.civ4(running=docker["running_rooms"]))
 
     snapshot = {
         "collected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

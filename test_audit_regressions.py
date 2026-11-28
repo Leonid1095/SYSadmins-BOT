@@ -157,8 +157,15 @@ class BotRegressionTests(unittest.TestCase):
         with patch.object(bot.incidents, "directory", return_value="/fake/incident"), \
              patch.object(bot.converse, "submit", return_value="f" * 16), \
              patch.object(bot.converse, "collect", return_value="Причина найдена"), \
+             patch.object(bot.incidents, "record_choice"), \
              patch.object(bot, "ASK_POLL_SECONDS", 0):
-            asyncio.run(bot.ask_watchdog(update, MagicMock()))
+            async def run_and_finish():
+                context = MagicMock()
+                await bot.ask_watchdog(update, context)
+                thinking.edit_text.assert_not_awaited()
+                task = context.application.create_task.call_args.args[0]
+                await task
+            asyncio.run(run_and_finish())
         text = thinking.edit_text.await_args.args[0]
         self.assertIn(incident, text)
         next_message = SimpleNamespace(reply_to_message=SimpleNamespace(text=text))
