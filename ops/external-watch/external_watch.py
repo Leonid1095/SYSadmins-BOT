@@ -12,7 +12,6 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -143,9 +142,6 @@ def measure(config):
         result = "up"
     return {"result": result, "targets": observed, "controls": controls}
 
-
-def now_utc(timestamp):
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
 
 
 def advance(state, sample, config, now):
@@ -321,16 +317,15 @@ class Telegram:
 def human_notice(incident, sample, config, recovery):
     current = sample["targets"]
     if recovery:
-        healthy = sum(bool(row["ok"]) for row in current.values())
-        heading = f"🟢 Внешняя доступность восстановилась. Отвечают {healthy} из {len(current)} целей."
+        remaining = ", ".join(label for label, row in current.items() if not row["ok"])
+        if remaining:
+            return f"🟢 Сервисы PLGames снова доступны из интернета.\nЕщё не отвечают при проверке — {remaining}."
+        return "🟢 Все проверяемые сервисы PLGames снова доступны из интернета."
     else:
         failed = ", ".join(label for label, row in current.items() if not row["ok"])
-        heading = (f"🔴 Не отвечают сервисы PLGames из точки «{config.observer}»\n"
-                   f"Затронуты {failed}. Контрольный внешний адрес отвечает.\n"
-                   "Проверь входящие соединения или консоль хостинга.")
-    return (f"{heading}\n"
-            f"Открыто {now_utc(incident['opened_at'])}\n"
-            f"Внешний инцидент {incident['id']}")
+        return ("🔴 Сервисы PLGames не открываются из интернета.\n"
+                f"Проверка из «{config.observer}» не получила ответа от этих сервисов — {failed}.\n\n"
+                "Проверьте, открываются ли они у вас. Если нет, откройте панель хостинга.")
 
 
 def poll(config, state_dir):

@@ -134,6 +134,27 @@ class SafetyTest(unittest.TestCase):
         data = keyboard["inline_keyboard"][0][0]["callback_data"]
         self.assertEqual(data, "wd:20260908T120000Z:0")
 
+    def test_сбой_сайта_в_телеграме_без_технических_подробностей(self):
+        notice = result([{"kind": "external_sites", "key": "https://example.org/?private=data",
+                          "severity": "crit", "detail": "Снаружи получен HTTP 502."}],
+                        meta={"fact_only": True})
+        notice["duty_decision"] = {
+            "question": "Разбираться с DNS?",
+            "diagnosis": {"checks": [{}], "summary": "journalctl -u nginx.service"},
+        }
+        text = notify._message_text(notice)
+        self.assertIn("example.org</b> — сайт не прошёл проверку из интернета", text)
+        self.assertIn("Проверьте, открывается ли сайт из другой сети", text)
+        self.assertNotRegex(text, r"HTTP|journalctl|DNS|private=data")
+        self.assertIn("<tg-spoiler>Номер события 20260908T120000Z</tg-spoiler>", text)
+
+    def test_потеря_данных_об_удалённом_сервере_не_выглядит_как_его_отказ(self):
+        event = {"kind": "remote", "key": "Сервер в Риге", "severity": "crit",
+                 "slot": "remote.Сервер в Риге.reachable", "detail": "EOF, SSH transport failed"}
+        text = notify._message_text(result([event], meta={"fact_only": True}))
+        self.assertIn("доступность пока не подтверждена", text)
+        self.assertNotIn("SSH", text)
+
 
 class MarkTest(unittest.TestCase):
 

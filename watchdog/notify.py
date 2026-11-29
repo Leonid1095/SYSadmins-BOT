@@ -143,69 +143,137 @@ def api_call(token, method, payload):
         return {"ok": False, "description": scrub(f"{type(exc).__name__}: {exc}")}
 
 
-NEXT_STEP = {
-    "disk": "Посмотрите, какой раздел заполняется и что занимает больше всего места.",
-    "cpu": "Проверьте текущую нагрузку и процессы, которые занимают процессор.",
-    "memory": "Посмотрите, какие процессы расходуют больше всего памяти.",
-    "temperature": "Проверьте охлаждение и процессы, которые нагружают сервер.",
-    "systemd": "Откройте журнал указанной службы и проверьте первую ошибку.",
-    "docker": "Откройте журнал контейнера и проверьте, почему он остановился или перезапускается.",
-    "http": "Откройте сайт и проверьте, отвечает ли приложение за ним.",
-    "cert": "Проверьте, когда запланировано автоматическое продление сертификата.",
-    "smart": "Проверьте резервную копию и запланируйте диагностику диска.",
-    "remote": "Посмотрите метрики и журнал агента на указанном сервере.",
-    "coverage": "Проверьте связь с источником данных. Состояние наблюдаемых объектов пока неизвестно.",
-    "offsite": "Проверьте журнал plgames-offsite-backup.service и очередь внешней загрузки.",
-    "restart_loop": "Откройте журнал службы и найдите первую ошибку перед перезапусками.",
-    "external_sites": "Проверьте публичный DNS, сертификат и доступ к адресу из внешней сети.",
-    "pilot": "Проверьте состояние локального агента и причину отказа его штатного восстановления.",
-    "civ4": "Если игроки ещё в комнате, попросите затронутых игроков переподключиться.",
-    "plgamesbot": "Проверьте, отвечает ли бот в чате канала.",
-    "plgamesbot_public": "Проверьте, какие каналы сейчас видны в публичном списке.",
-}
-
-
 def plain_notice(result):
     events = result["events"]
     severity = result["verdict"]["severity"]
-    lines = [f"{SEVERITY_MARK.get(severity, '⚪️')} <b>{esc(result['verdict']['headline'])}</b>", ""]
-    for event in events[:5]:
-        lines.append(f"• <b>{esc(subject_of(event))}</b> — {esc(event['detail'])}")
+    titles = {"crit": "Нужно внимание", "warn": "Есть проблема", "resolved": "Работа восстановлена"}
+    title = titles.get(severity, "Состояние изменилось")
+    lines = [f"{SEVERITY_MARK.get(severity, '⚪️')} <b>{title}</b>", ""]
+    for event in events[:4]:
+        lines.append(f"• <b>{esc(alert_subject(event))}</b> — {esc(alert_detail(event))}")
     if result.get("awaiting_data"):
-        names = ", ".join(esc(subject_of(event)) for event in result["awaiting_data"][:3])
-        lines.append(f"• Пока нет свежих данных: {names}.")
-    if len(events) > 5:
-        lines.append(f"• Ещё {len(events) - 5} событий в этом инциденте.")
+        names = ", ".join(esc(alert_subject(event)) for event in result["awaiting_data"][:3])
+        lines.append(f"• Пока нет свежих данных по этим проверкам — {names}.")
+    if len(events) > 4:
+        lines.append(f"• Других изменений — {len(events) - 4}.")
     decision = result.get("duty_decision") or {}
     diagnosis = decision.get("diagnosis") or {}
-    if diagnosis and diagnosis.get("summary"):
-        lines += ["", "<b>Что проверил Сторож</b>", esc(str(diagnosis["summary"])[:600])]
-        if diagnosis.get("scope"):
-            lines.append(esc(str(diagnosis["scope"])[:350]))
-        for cause in (diagnosis.get("causes") or [])[:2]:
-            lines.append(esc(str(cause)[:350]))
-    report = result.get("triage") or decision.get("review")
-    if report:
-        lines += ["", "<b>Разбор Сторожа</b>"]
-        if report.get("status") == "reviewed":
-            lines.append(esc(report["summary"]))
-            if report.get("confidence") == "limited":
-                lines.append("Пока не хватает данных, чтобы подтвердить причину.")
-            if report.get("question"):
-                lines.append(esc(report["question"]))
-            if report.get("persisted"):
-                lines.append("Сигналы сохранились после дополнительной проверки.")
-        else:
-            lines.append("Подтвердить причину не удалось. Нужна проверка по фактам ниже.")
-    kinds = list(dict.fromkeys(event["kind"] for event in events))
-    steps = [NEXT_STEP[kind] for kind in kinds if kind in NEXT_STEP]
-    if steps:
-        lines += ["", "<b>Что проверить</b>", *[esc(step) for step in steps[:3]]]
-    if decision.get("question"):
-        lines += ["", "<b>Нужно твоё решение</b>", esc(str(decision["question"])[:320])]
-    lines += ["", "<i>Ответьте на сообщение, если нужен разбор.</i>",
-              f"<code>{esc(result['incident'])}</code>"]
+    if any(str(cause).startswith("Локальный маршрут отвечает.") for cause in diagnosis.get("causes", ())):
+        lines += ["", "На самом сервере сайт отвечает. Сбой подтверждён при проверке из интернета."]
+    elif diagnosis.get("summary") or diagnosis.get("checks"):
+        lines += ["", "Сторож собрал дополнительные данные о сбое."]
+    review = result.get("triage") or decision.get("review") or {}
+    if review.get("persisted"):
+        lines += ["", "Проблема сохраняется после повторной проверки."]
+    elif review.get("status") == "reviewed" and review.get("confidence") == "limited":
+        lines += ["", "Пока не хватает данных, чтобы понять причину."]
+    elif review and review.get("status") != "reviewed":
+        lines += ["", "Сторож пока не смог подтвердить причину."]
+    if events and severity in ("crit", "warn"):
+        first = next((event for event in events if event.get("severity") == "crit"), events[0])
+        step = ALERT_STEPS.get(first.get("kind"), "Ответьте на сообщение, чтобы узнать подробности.")
+        if first.get("slot") == "offsite.restore":
+            step = "Выберите копию для повторной проверки восстановления."
+        label = "Нужно ваше решение" if decision.get("question") else "Что делать"
+        lines += ["", f"<b>{label}</b>", esc(step)]
+    lines += ["", "<i>Ответьте на сообщение, если нужны подробности.</i>", incident_ref(result)]
     return "\n".join(lines)
+
+
+ALERT_STEPS = {
+    "disk": "Решите, что можно перенести с диска, пока на нём есть место.",
+    "cpu": "Проверьте, какая задача нагружает сервер и можно ли её отложить.",
+    "memory": "Проверьте, какую задачу можно остановить или перенести.",
+    "temperature": "Проверьте охлаждение сервера.",
+    "systemd": "Запросите причину остановки перед перезапуском службы.",
+    "docker": "Запросите причину сбоя перед перезапуском приложения.",
+    "restart_loop": "Проверьте, что изменилось перед первым сбоем.",
+    "http": "Проверьте, открывается ли сайт у вас.",
+    "external_sites": "Проверьте, открывается ли сайт из другой сети.",
+    "cert": "Проверьте, когда будет продлена защита соединения с сайтом.",
+    "smart": "Проверьте, что резервная копия доступна, и запланируйте проверку диска.",
+    "remote": "Проверьте сервер через панель хостинга.",
+    "coverage": "Проверьте, можно ли получить данные вручную.",
+    "offsite": "Проверьте, когда в последний раз удалось сохранить копию вне сервера.",
+    "pilot": "Проверьте службу, которая передаёт данные о сервере.",
+    "plgamesbot": "Проверьте, отвечает ли бот в чате канала.",
+    "plgamesbot_public": "Проверьте публичный список каналов.",
+    "civ4": "Попросите игроков, у которых сбилась игра, переподключиться.",
+}
+
+
+def incident_ref(result):
+    return f"<tg-spoiler>Номер события {esc(result['incident'])}</tg-spoiler>"
+
+
+def alert_subject(event):
+    kind = event.get("kind")
+    key = str(event.get("key") or "")
+    if kind == "disk":
+        return {"root": "Системный диск", "hdd": "Диск с резервными копиями"}.get(key, "Диск")
+    if kind == "pilot":
+        return "Проверки сервера"
+    if kind == "offsite":
+        return "Проверка восстановления" if event.get("slot") == "offsite.restore" else "Внешняя резервная копия"
+    if kind in ("http", "external_sites", "cert"):
+        return short_target(key.partition("?")[0]) or "Сайт"
+    if kind in ("systemd", "restart_loop", "docker"):
+        title = "Приложение" if kind == "docker" else "Служба"
+        return f"{title} {key.removesuffix('.service')}" if key else title
+    return subject_of(event) if kind in KIND_NAME else "Проверка сервера"
+
+
+def alert_detail(event):
+    kind = event.get("kind")
+    detail = str(event.get("detail") or "")
+    ended = event.get("to") == "ok" or (event.get("severity") == "resolved" and event.get("to") != "warn")
+    if ended:
+        return "снова в норме."
+    if event.get("flapping"):
+        return "работа нестабильна."
+    if kind in ("http", "external_sites"):
+        code = re.search(r"\bHTTP ([1-5]\d\d)\b", detail)
+        if code and code[1] in ("401", "403"):
+            return "при проверке сайт отказал в доступе."
+        if code and code[1] == "404":
+            return "проверяемая страница не открывается."
+        return "сайт не прошёл проверку из интернета." if kind == "external_sites" else "сайт не прошёл проверку доступности."
+    if kind == "cert":
+        days = re.search(r"-?\d+", detail)
+        if days and int(days[0]) > 0:
+            return f"защиту соединения нужно продлить в ближайшие дни. Осталось дней — {days[0]}."
+        return "срок защиты соединения истёк." if days else "не удалось подтвердить срок защиты соединения."
+    if kind == "remote" and (event.get("slot", "").endswith(".reachable") or not re.search(r"\d+\s*[%°]", detail)):
+        return "сервер перестал присылать данные. Его доступность пока не подтверждена."
+    if kind in ("disk", "memory", "cpu", "temperature", "remote"):
+        metric = re.search(r"-?\d+(?:[.,]\d+)?\s*[%°]", detail)
+        if metric:
+            value = metric[0].replace(" ", "")
+            if "подкачка" in detail:
+                return "оперативная память почти заполнена. Сервер может работать медленнее."
+            if value.endswith("°"):
+                return f"температура поднялась до {value}C."
+            if "памят" in detail:
+                return f"оперативная память заполнена на {value}."
+            if event.get("slot", "").endswith(".load_per_core_pct"):
+                return "задачи ждут, пока освободится процессор."
+            if "процессор" in detail:
+                return f"нагрузка на процессор высокая. Последний замер — {value}."
+            return f"занято {value} места."
+    if kind == "offsite" and event.get("slot") == "offsite.restore":
+        return "успешное восстановление из резервной копии пока не подтверждено."
+    return {
+        "systemd": "служба остановилась.",
+        "docker": "приложение не отвечает на проверку." if event.get("list_field") == "unhealthy" else "приложение остановилось или не может запуститься.",
+        "restart_loop": "служба несколько раз перезапустилась. Стабильная работа пока не подтверждена.",
+        "coverage": "данные перестали обновляться. Состояние пока неизвестно.",
+        "offsite": "свежая копия вне сервера пока не подтверждена.",
+        "smart": "проверка диска обнаружила проблему.",
+        "pilot": "не удаётся подтвердить, что служба проверок работает.",
+        "plgamesbot": "бот в чате канала перестал подавать признаки работы.",
+        "plgamesbot_public": "есть проблема с публичным списком каналов.",
+        "civ4": "состояние игры у участников разошлось.",
+    }.get(kind, "проверка обнаружила отклонение.")
 
 
 def render(result):

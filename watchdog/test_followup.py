@@ -273,7 +273,7 @@ class FollowupTest(unittest.TestCase):
     def test_движение_называет_состояние_словами(self):
         event = {"kind": "systemd", "key": "demo-app.service", "list_field": "failed"}
         still = followup.movement(event, {}, {"systemd": {"failed": ["demo-app.service"]}})
-        self.assertIn("по-прежнему упала", still)
+        self.assertIn("служба остановилась", still)
         self.assertNotIn("failed", still)
 
     def test_удалённый_сервер_называется_своим_именем(self):

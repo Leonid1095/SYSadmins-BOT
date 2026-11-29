@@ -86,7 +86,7 @@ fi
         self.assertEqual(self.monitor(93, 0).returncode, 1)
         self.assertEqual(self.monitor(60, 1).returncode, 0)
         self.assertNotIn("disk_critical", self.marks())
-        self.assertEqual((self.root / "attempts").read_text().count("Диск почти полон"), 1)
+        self.assertEqual((self.root / "attempts").read_text().count("Системный диск почти полон"), 1)
 
     def test_emergency_is_marked_only_after_delivery(self):
         self.delivery(True)

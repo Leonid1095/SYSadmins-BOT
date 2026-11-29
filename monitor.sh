@@ -252,12 +252,12 @@ watchdog_problem() {
     local age now mtime
     now=$(date +%s)
     if ! mtime=$(stat -c %Y -- "$WATCHDOG_STATE" 2>/dev/null); then
-        echo "Состояние Сторожа недоступно. Проверьте <code>systemctl status watchdog.timer</code>."
+        echo "Основной сторож перестал передавать данные. Проверьте, работает ли он."
         return 0
     fi
     age=$((now - mtime))
     if (( age < 0 || age > WATCHDOG_MAX_AGE )); then
-        echo "Сторож давно не обновлял данные. Проверьте <code>systemctl status watchdog.timer</code>."
+        echo "Основной сторож давно не обновлял данные. Проверьте, работает ли он."
         return 0
     fi
     if ! python3 - "$WATCHDOG_DELIVERY" "$WATCHDOG_MAX_AGE" <<'PYTHON'
@@ -275,7 +275,7 @@ except (OSError, ValueError, TypeError, KeyError):
 sys.exit(0 if healthy else 1)
 PYTHON
     then
-        echo "Не подтверждена работа основной очереди уведомлений. Проверьте <code>journalctl -u watchdog.service -n 30</code>."
+        echo "Доставка сообщений от основного сторожа не подтверждается. Проверьте его связь с Telegram."
         return 0
     fi
     return 1
@@ -330,7 +330,7 @@ if [ -n "$DISK_PERCENT" ] && [ "$DISK_PERCENT" -ge "$DISK_CRIT" ]; then
     if [ "$DISK_PERCENT" -ge "$DISK_EMERG" ]; then
         clear_mark "disk_critical"
     elif ! was_sent "disk_critical"; then
-        add_alert "disk_critical" "🔴 <b>Диск почти полон:</b> занято ${DISK_PERCENT}% корневого раздела. Когда места не останется, начнут падать базы и логи. Смотрите, чем занято: <code>docker system df</code>, <code>journalctl --disk-usage</code>"
+        add_alert "disk_critical" "🔴 <b>Системный диск почти полон.</b> Занято ${DISK_PERCENT}%. Если место закончится, приложения могут перестать сохранять данные. Проверьте, что можно перенести с диска."
     fi
 elif [ -n "$DISK_PERCENT" ] && [ "$DISK_PERCENT" -ge "$DISK_WARN" ]; then
     clear_mark "disk_critical"
@@ -503,7 +503,7 @@ while read -r unit; do
         continue
     fi
     if ! was_sent "failed_${unit}"; then
-        add_alert "failed_${unit}" "🔴 <b>Служба упала:</b> $(html_escape "$unit"). systemd пытался поднять её и сдался. Причина в журнале: <code>journalctl -u $(html_escape "$unit") -n 50</code>"
+        add_alert "failed_${unit}" "🔴 <b>Служба остановилась с ошибкой.</b> Название службы — $(html_escape "${unit%.service}"). Перед запуском проверьте причину остановки."
     fi
 done < <(systemctl list-units --type=service --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}')
 
@@ -529,13 +529,13 @@ if command -v docker &> /dev/null; then
         esac
         if [ "$cstate" != "running" ]; then
             if ! was_sent "docker_down_${cname}"; then
-                add_alert "docker_down_${cname}" "🔴 <b>Контейнер не работает:</b> $(html_escape "$cname") — ${cstate}. Проверьте: <code>docker logs --tail 50 $(html_escape "$cname")</code>"
+                add_alert "docker_down_${cname}" "🔴 <b>Приложение не запущено.</b> Название — $(html_escape "$cname"). Проверьте причину остановки."
             fi
         else
             clear_mark "docker_down_${cname}"
             if printf '%s' "$cstatus" | grep -q "(unhealthy)"; then
                 if ! was_sent "docker_unhealthy_${cname}"; then
-                    add_alert "docker_unhealthy_${cname}" "🟡 <b>Контейнер нездоров:</b> $(html_escape "$cname") работает, но его проверка здоровья не проходит — снаружи сервис уже может не отвечать."
+                    add_alert "docker_unhealthy_${cname}" "🟡 <b>Приложение не прошло проверку.</b> Название — $(html_escape "$cname"). Проверьте, работает ли оно для пользователей."
                 fi
             else
                 clear_mark "docker_unhealthy_${cname}"
@@ -563,7 +563,7 @@ for url in "${ENDPOINTS[@]}"; do
     key="http_$(printf '%s' "$url" | tr -c 'a-zA-Z0-9' '_')"
     if [[ ! "$code" =~ ^[23][0-9][0-9]$ ]]; then
         if ! was_sent "$key"; then
-            add_alert "$key" "🔴 <b>Проверка сайта не прошла:</b> $(html_escape "$url") — HTTP ${code}. Проверьте страницу и приложение за ней."
+            add_alert "$key" "🔴 <b>Сайт не прошёл проверку доступности.</b> Проверьте, открывается ли $(html_escape "${url%%\?*}") у вас."
         fi
     else
         clear_mark "$key"

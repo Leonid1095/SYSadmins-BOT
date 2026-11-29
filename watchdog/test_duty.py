@@ -58,7 +58,7 @@ class DutyDelivery(unittest.TestCase):
         with patch.object(triage, "review", side_effect=AssertionError("model on alert delivery")), \
                 patch.object(notify, "api_call", return_value={"ok": True, "result": {"message_id": 7}}) as api:
             self.assertEqual(notify.deliver(state), 0)
-        self.assertIn("Нужно твоё решение", api.call_args.args[2]["text"])
+        self.assertIn("Нужно ваше решение", api.call_args.args[2]["text"])
         self.assertEqual(api.call_count, 1)
 
     def test_supervisor_recovery_does_not_send_a_new_alert(self):
@@ -139,12 +139,13 @@ class DutyDelivery(unittest.TestCase):
             report_path.mkdir(parents=True)
             safe_files.atomic_json(report_path / "diagnosis.json", {
                 "checked_at": time.time(), "summary": "Отказ подтверждён снаружи.",
-                "scope": "Локальный ответ доступен.", "active_targets": [events[0]["slot"]],
+                "causes": ["Локальный маршрут отвечает. Сбой подтверждён на внешнем пути к адресу."],
+                "active_targets": [events[0]["slot"]],
             })
             followup.process(str(incident), {}, facts, time.time(), "fake", "1")
             followup.process(str(incident), {}, facts, time.time(), "fake", "1")
         self.assertEqual([call.args[1] for call in api.call_args_list], ["sendMessage", "editMessageText"])
-        self.assertIn("Локальный ответ доступен", api.call_args.args[2]["text"])
+        self.assertIn("На самом сервере сайт отвечает", api.call_args.args[2]["text"])
         self.assertEqual(duty.summary(time.time())["owner"], 1)
 
 

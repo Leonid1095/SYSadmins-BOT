@@ -49,10 +49,9 @@ if [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$owner" =~ ^[0-9]+$ ]]; then
     # curl получает URL по stdin, чтобы токен не попадал в аргументы процесса.
     if response=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" |
         curl --config - --fail --silent --max-time 15 --proxy "$TG_PROXY" \
-            --data-urlencode "chat_id=${owner}" --data-urlencode "text=⚠️ ALIS — ошибка проверки стенда alis.lkds-room.ru.
-${out}
+            --data-urlencode "chat_id=${owner}" --data-urlencode "text=⚠️ Не удалось проверить работу тестового ALIS.
 
-Журнал: $LOG") && printf '%s' "$response" |
+Откройте alis.lkds-room.ru и проверьте, что стенд доступен.") && printf '%s' "$response" |
         python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("ok") is not True)' 2>/dev/null; then
         echo "$now" > "$STATE"
         echo "[$ts] уведомление доставлено" >> "$LOG"

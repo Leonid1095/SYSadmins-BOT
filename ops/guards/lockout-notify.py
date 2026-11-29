@@ -51,20 +51,28 @@ def save(path, state):
             pending.unlink(missing_ok=True)
 
 
-def preview(text):
-    return " ".join(text.split()).encode("utf-16-le")[:200].decode("utf-16-le", errors="ignore")
+ACCESS_PROBLEMS = {
+    "на :22 снова": "Защита от частых подключений может блокировать служебный доступ к серверу.",
+    "маршрут до ": "Сервер не может связаться с частью внутренней сети. Автоматическая проверка это не исправила.",
+    "docker-мост ": "Сеть одного из приложений пересекается с внутренней сетью сервера.",
+    "в /etc/docker/": "Новые приложения могут занять адреса внутренней сети сервера.",
+    "служба ssh ": "Служба удалённого доступа к серверу остановилась.",
+}
 
 
 def make_message(fixes, self_fixes, problems, now):
     lines = ["🔓 Сторож доступа к серверу"]
-    for text, seen in fixes.items():
+    if fixes:
+        seen = min(fixes.values())
         delayed = datetime.fromtimestamp(seen, timezone.utc).strftime(" (%d.%m %H:%M UTC)") if now - seen >= 600 else ""
-        lines.append(f"✅ Исправлено{delayed} — {preview(text)}")
-    for text in self_fixes[:4]:
-        lines.append(f"🔓 Снят бан — {preview(text)}")
+        lines.append(f"✅ Сторож восстановил связь с внутренней сетью{delayed}.")
+    if self_fixes:
+        lines.append(f"✅ Сторож снял блокировки со служебных подключений. Снято блокировок — {len(self_fixes)}.")
     for text in problems[:4]:
-        lines.append(f"⚠️ Требует проверки — {preview(text)}")
-    if len(self_fixes) > 4 or len(problems) > 4:
+        summary = next((value for prefix, value in ACCESS_PROBLEMS.items() if text.startswith(prefix)),
+                       "Проверка обнаружила проблему с доступом к серверу.")
+        lines.append(f"⚠️ {summary}")
+    if len(problems) > 4:
         lines.append("Полный список в журнале сторожа доступа.")
     return "\n".join(lines)
 

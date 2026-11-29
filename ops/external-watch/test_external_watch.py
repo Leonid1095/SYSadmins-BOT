@@ -83,7 +83,7 @@ class IncidentTests(unittest.TestCase):
         self.sample(readings(), 1240)
         self.assertEqual(self.send_at(1240), "recovery_edited")
         self.assertEqual(self.telegram.deliver.call_args.args[1], 7)
-        self.assertIn("Отвечают 2 из 2", self.telegram.deliver.call_args.args[0])
+        self.assertIn("снова доступны из интернета", self.telegram.deliver.call_args.args[0])
         self.assertIsNone(self.state["active"])
         self.assertEqual(self.dispatch_state["receipts"]["1120"]["edited_at"], 1240)
         self.assertEqual(self.send_at(1300), "ready")

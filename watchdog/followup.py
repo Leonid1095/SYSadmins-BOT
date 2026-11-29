@@ -126,11 +126,11 @@ def _fmt(field, value):
     if value is None:
         return "нет данных"
     if field == "reachable":
-        return "отвечает" if value else "молчит"
+        return "данные поступают" if value else "данные не поступают"
     if field == "cert_days":
         return f"{value} дн."
     if field == "http":
-        return f"HTTP {value}"
+        return "сайт отвечает" if alert_policy.http_ok(value) else "сайт не проходит проверку"
     return f"{value}{UNITS.get(field, '')}"
 
 
@@ -145,14 +145,14 @@ def still_broken(event, bands, facts):
 
 def movement(event, then_facts, now_facts):
     """Одна строка: сдвинулось ли что-нибудь с момента инцидента."""
-    subject = notify.subject_of(event)
+    subject = notify.alert_subject(event)
     key = str(event.get("key") or "")
 
     list_field = event.get("list_field")
     if list_field:
         section = (now_facts.get(event.get("kind")) or {}).get(list_field) or []
         if key in section:
-            return f"{subject}: по-прежнему {delta.describe_list(list_field, False)}"
+            return f"{subject} — {notify.alert_detail(event)}"
         # Без «сам»: у службы и контейнера разный род, и приписка ломалась бы
         # грамматикой на ровном месте. «Снова работает» и так говорит о том,
         # что вмешательства не было.
@@ -160,13 +160,15 @@ def movement(event, then_facts, now_facts):
 
     slot = event.get("slot")
     if not slot:
-        return f"{subject}: {event.get('detail') or 'без подробностей'}"
+        return f"{subject} — {notify.alert_detail(event)}"
 
     was, field = value_at(slot, then_facts)
     now, field_now = value_at(slot, now_facts)
     field = field_now or field
     if now is None:
-        return f"{subject}: объекта больше нет в проверках"
+        return f"{subject} — свежих данных пока нет."
+    if field in ("http", "reachable", "smart") or field in alert_policy.STATUS_ROWS:
+        return f"{subject} — {notify.alert_detail(event)}"
     if was == now:
         return f"{subject}: без изменений, {_fmt(field, now)}"
     return f"{subject}: было {_fmt(field, was)}, сейчас {_fmt(field, now)}"
@@ -231,24 +233,23 @@ def humanize(seconds):
 def render_reminder(result, moves, elapsed, is_last):
     lines = [f"🔴 <b>Проблема остаётся {humanize(elapsed)}</b>", ""]
     lines.extend(f"• {notify.esc(move)}" for move in moves[:5])
-    lines += ["", "<i>Ответьте на сообщение, если нужен разбор.</i>",
-              f"<code>{notify.esc(result['incident'])}</code>"]
+    lines += ["", "<i>Ответьте на сообщение, если нужны подробности.</i>", notify.incident_ref(result)]
     return "\n".join(lines)
 
 
 def edit_status(token, owner, message_id, result, bands, facts, recovered):
-    title = "Устранено" if recovered else "Стало лучше. Предупреждение ещё действует"
+    title = "Работа восстановлена" if recovered else "Стало лучше. Проблема ещё остаётся"
     mark = "🟢" if recovered else "🟡"
     lines = [f"{mark} <b>{title}</b>", ""]
     for event in result["events"][:5]:
-        subject = notify.esc(notify.subject_of(event))
+        subject = notify.esc(notify.alert_subject(event))
         if recovered:
             lines.append(f"• {subject}")
         else:
             band = alert_policy.band_at(event, bands, facts)
             if band == "warn":
                 lines.append(f"• {notify.esc(movement(event, {}, facts))}")
-    lines.extend(["", f"<code>{notify.esc(result['incident'])}</code>"])
+    lines.extend(["", notify.incident_ref(result)])
     response = notify.api_call(token, "editMessageText", {
         "chat_id": owner, "message_id": message_id, "text": "\n".join(lines),
         "parse_mode": "HTML", "reply_markup": {"inline_keyboard": []},
@@ -305,7 +306,7 @@ def attach_diagnosis(result, events, original, now, token, owner):
         "parse_mode": "HTML", "reply_markup": notify.keyboard(amended),
         "disable_web_page_preview": "true",
     })
-    if reply.get("ok"):
+    if reply.get("ok") or "message is not modified" in str(reply.get("description", "")).lower():
         _write_json(os.path.join(result["incident_dir"], "verdict.json"), amended)
         duty.record(amended, "notified", amended["duty_decision"]["question"], now)
 

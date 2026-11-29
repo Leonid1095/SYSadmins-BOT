@@ -111,9 +111,9 @@ class DurableDelivery(unittest.TestCase):
                 self.assertEqual(len(list((root / "pending").glob("*.json"))), 1)
                 self.assertEqual(delta.load_state()["outbox"], [])
                 text = api.call_args.args[2]["text"]
-                self.assertIn("Диск корневого раздела", text)
+                self.assertIn("Системный диск", text)
                 self.assertIn("занято 98%", text)
-                self.assertIn("Что проверить", text)
+                self.assertIn("Что делать", text)
 
                 recovered = delta.update(snapshot(), delta.load_state(), 1_700_000_600, True)[0]
                 delta.save_state(recovered)

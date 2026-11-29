@@ -124,7 +124,7 @@ class AutomaticReview(unittest.TestCase):
         with patch.object(notify, "api_call", return_value={"ok": True,
                           "result": {"message_id": 1}}) as api:
             self.assertEqual(notify.deliver(snapshot(events)), 0)
-        self.assertIn("сохранились после дополнительной проверки", api.call_args.args[2]["text"])
+        self.assertIn("Проблема сохраняется после повторной проверки", api.call_args.args[2]["text"])
         self.assertTrue((incident / "message.json").is_file())
 
     def test_critical_is_sent_before_model_and_before_older_warning(self):
@@ -150,7 +150,7 @@ class AutomaticReview(unittest.TestCase):
             self.assertEqual(notify.deliver(state), 0)
         self.assertEqual([method for method, _ in order],
                          ["sendMessage", "sendMessage", "model", "editMessageText"])
-        self.assertIn("<code>b</code>", order[0][1])
+        self.assertIn("Номер события b</tg-spoiler>", order[0][1])
 
     def test_critical_escalation_of_a_queued_warning_is_sent_once(self):
         warnings = metrics()
@@ -163,7 +163,7 @@ class AutomaticReview(unittest.TestCase):
                              "result": {"message_id": 1}}) as api:
             self.assertEqual(notify.deliver(state), 0)
         self.assertEqual(api.call_count, 1)
-        self.assertIn("<code>a</code>", api.call_args.args[2]["text"])
+        self.assertIn("Номер события a</tg-spoiler>", api.call_args.args[2]["text"])
         self.assertEqual(list(self.pending.iterdir()), [])
 
     def test_model_unavailable_sends_facts(self):
@@ -173,7 +173,7 @@ class AutomaticReview(unittest.TestCase):
                 patch.object(notify, "api_call", return_value={"ok": True,
                              "result": {"message_id": 1}}) as api:
             self.assertEqual(notify.deliver(snapshot(events)), 0)
-        self.assertIn("Подтвердить причину не удалось", api.call_args.args[2]["text"])
+        self.assertIn("Сторож пока не смог подтвердить причину", api.call_args.args[2]["text"])
 
     def test_confident_label_alone_cannot_defer_an_incident(self):
         events = metrics()
